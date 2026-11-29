@@ -51,6 +51,7 @@ AGY_CLI_NAME = "agy.exe" if sys.platform == "win32" else "agy"
 DISCOVERY_TIMEOUT_S = 15.0
 COMPACT_TIMEOUT_S = 600.0
 AGY_PROMPT_MAX_BYTES = 160_000
+AGY_TOOL_OUTPUT_MAX_BYTES = 8_000
 _EFFORT_SUFFIX_RE = re.compile(rf"^(gemini-.+)-({'|'.join(EFFORT_LEVELS)})$")
 _EFFORT_LABEL_RE = re.compile(r"\s*\((Low|Medium|High|XHigh|Max|Ultra)\)\s*$")
 _AGY_EXECUTOR_ERROR_PREFIXES = (
@@ -217,6 +218,9 @@ class GoogleBackend:
             "Antigravity CLI (`agy`) was not found on PATH. Install agy or configure a Google Gemini API key.",
         )
         return self.cli_path
+
+    def tool_output_max_bytes(self, auth: ProviderAuth) -> int | None:
+        return None if auth.direct_api_key() is not None else AGY_TOOL_OUTPUT_MAX_BYTES
 
     @staticmethod
     async def _send(proc: asyncio.subprocess.Process, payload: dict[str, Any]) -> None:
@@ -585,7 +589,10 @@ class GoogleBackend:
                         },
                         disconnect_message="Antigravity ACP disconnected before receiving prompt.",
                     )
-                    yield SessionStarted(session_id)
+                    yield SessionStarted(
+                        session_id,
+                        system_context_persisted=(resume_session_id is None),
+                    )
 
                     current_block: list[str] = []
                     last_context_usage: dict[str, Any] | None = None

@@ -1,6 +1,7 @@
 """Conversation orchestration for a scientific exploration session."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -39,6 +40,10 @@ logger = logging.getLogger("nocturnomath")
 
 PROMPT_MODES = ("steer", "queue")
 DEFAULT_PROMPT_MODE = "steer"
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 @dataclass
@@ -209,6 +214,12 @@ class ExplorationSession:
             and data.get("status") != "slurm-error"
         ):
             self.status = "thinking"
+        elif (
+            event_type == "record_changed"
+            and self._acked_record_events is not None
+            and not self._record_dirty
+        ):
+            self._acked_record_events = self.workspace.notes.event_count()
         payload = {"type": event_type, "timestamp": time.time(), **data}
         for subscriber in list(self.event_subscribers):
             try:
@@ -248,8 +259,16 @@ class ExplorationSession:
 
     def mark_record_dirty(self, reason: str = "concurrent"):
         """Ensure an explorer reloads the shared record on its next turn."""
+        was_compaction = (
+            self._record_dirty and self._record_reload_reason == "compaction"
+        )
         self._record_dirty_seq += 1
-        self._record_reload_reason = reason
+        if reason == "compaction":
+            self._record_reload_reason = "compaction"
+            if self._system_record_events is not None:
+                self._acked_record_events = self._system_record_events
+        elif not was_compaction:
+            self._record_reload_reason = reason
 
     def _record_reload_heading(self) -> str:
         if self._record_reload_reason == "compaction":
@@ -261,6 +280,39 @@ class ExplorationSession:
             "The shared scientific record changed in another exploration. "
             "Treat this current copy as authoritative:\n\n"
         )
+
+    def _dirty_record_context(self) -> tuple[str, int]:
+        current_events = self.workspace.notes.event_count()
+        if self._system_record_events is None:
+            return self._record_reload_heading() + self.opening_notes(), current_events
+        baseline = (
+            self._system_record_events
+            if self._record_reload_reason in ("compaction", "resumed")
+            or self._acked_record_events is None
+            else self._acked_record_events
+        )
+        notes_block, is_full = self.workspace.opening_notes_since(baseline)
+        if not notes_block:
+            return "", current_events
+        if is_full:
+            return self._record_reload_heading() + notes_block, current_events
+        if self._record_reload_reason == "compaction":
+            heading = (
+                "Conversation history was compacted. "
+                "The initial scientific record remains in the system prompt; "
+                "treat these updates since then as authoritative:\n\n"
+            )
+        elif self._record_reload_reason == "resumed":
+            heading = (
+                "The shared scientific record changed since this session started. "
+                "Treat these updates as authoritative:\n\n"
+            )
+        else:
+            heading = (
+                "The shared scientific record changed in another exploration. "
+                "Treat these updates as authoritative:\n\n"
+            )
+        return heading + notes_block, current_events
 
     def _reset_conversation_state(self) -> None:
         self._session_initialized = False
@@ -280,9 +332,13 @@ class ExplorationSession:
         self._record_dirty_seq = 0
         self._record_acked_seq = 0
         self._record_reload_reason = "concurrent"
+        self._system_record_events: int | None = None
+        self._acked_record_events: int | None = None
+        self._system_doc_hashes: dict[str, str] = {}
         self._pending_prompts: list[PendingPrompt] = []
         self._turn_model: str | None = None
         self._turn_selection: tuple[ProviderId, str, str | None] | None = None
+        self._turn_tool_output_max_bytes: int | None = None
         self._bound_turn: BoundTurnConfig | None = None
         self._pending_user_logs: list[str] | None = None
         self._pending_idle_emit = False
@@ -586,14 +642,56 @@ class ExplorationSession:
         if self._commit_turn_accepted is not None:
             self._commit_turn_accepted()
 
-        prefix = ""
+        header = (
+            "Nothing ran: the user sent a new message while you were working. "
+            "Do not call `verdict` for this unstarted probe. "
+            "Read and address the user's message before starting the next probe "
+            "(or reply without a probe if none is needed):\n\n"
+        )
+        steered_body = "\n\n".join(item.text for item in steered)
+        limit = self._turn_tool_output_max_bytes
+
+        record_block = ""
+        ack_events: int | None = None
         if self._record_dirty:
-            prefix = self._record_reload_heading() + self.opening_notes()
-            self._record_dirty = False
+            record_block, ack_events = self._dirty_record_context()
         document_prefix, sent_documents = self.document_context()
+
+        prefix = ""
+        deferred_notices: list[str] = []
+        if record_block:
+            candidate = header + record_block + steered_body
+            if limit is not None and len(candidate.encode("utf-8")) > limit:
+                deferred_notices.append(
+                    "Shared scientific record updates exceed inline tool output limits "
+                    "and will be delivered on the next turn.\n\n"
+                )
+            else:
+                prefix += record_block
+                self._record_dirty = False
+                if ack_events is not None and self._acked_record_events is not None:
+                    self._acked_record_events = max(
+                        self._acked_record_events, ack_events
+                    )
+        elif self._record_dirty:
+            self._record_dirty = False
+            if ack_events is not None and self._acked_record_events is not None:
+                self._acked_record_events = max(self._acked_record_events, ack_events)
+
         if sent_documents:
-            self._sent_documents.update(sent_documents)
-            prefix += document_prefix
+            candidate = header + prefix + document_prefix + steered_body
+            if limit is not None and len(candidate.encode("utf-8")) > limit:
+                names = ", ".join(sent_documents)
+                deferred_notices.append(
+                    f"Selected document updates ({names}) exceed inline tool output "
+                    "limits; call `read_document` to inspect them now, or they will "
+                    "be included automatically on the next turn.\n\n"
+                )
+            else:
+                self._sent_documents.update(sent_documents)
+                prefix += document_prefix
+
+        prefix = "".join(deferred_notices) + prefix
 
         for item in steered:
             self.log_transcript("user", text=item.text)
@@ -611,14 +709,7 @@ class ExplorationSession:
             "content": [
                 {
                     "type": "text",
-                    "text": (
-                        "Nothing ran: the user sent a new message while you were working. "
-                        "Do not call `verdict` for this unstarted probe. "
-                        "Read and address the user's message before starting the next probe "
-                        "(or reply without a probe if none is needed):\n\n"
-                        + prefix
-                        + "\n\n".join(item.text for item in steered)
-                    ),
+                    "text": header + prefix + steered_body,
                 }
             ],
         }
@@ -724,9 +815,27 @@ class ExplorationSession:
         resolved_owner = owner_provider if owner_provider in self.backends else None
         can_restore_native = sdk_id is not None and resolved_owner is not None
         self._reset_conversation_state()
-        if can_restore_native:
+        if can_restore_native and sdk_id is not None:
             self._active_provider = resolved_owner
             self._sdk_session_id = sdk_id
+            sys_events, sys_doc_hashes = self.workspace.session_system_baseline(
+                records, sdk_id
+            )
+            if sys_events is not None:
+                self._system_record_events = sys_events
+                self._acked_record_events = sys_events
+                self._system_doc_hashes = sys_doc_hashes
+                self._session_initialized = True
+                for doc in self.workspace.list_documents():
+                    name = doc["name"]
+                    expected_hash = sys_doc_hashes.get(name)
+                    if expected_hash is None:
+                        continue
+                    content = self.workspace.read_document(name)["content"]
+                    if _sha256_text(content) == expected_hash:
+                        self._sent_documents[name] = content
+                if self.workspace.notes.event_count() != sys_events:
+                    self.mark_record_dirty(reason="resumed")
         else:
             self._resume_prefix = self.workspace.recap(records)
             self._needs_recap = True
@@ -825,6 +934,9 @@ class ExplorationSession:
         self._active_provider = None
         self._owner_provider = provider
         self._sent_documents = {}
+        self._system_record_events = None
+        self._acked_record_events = None
+        self._system_doc_hashes = {}
         self.context_usage = None
         self._session_initialized = False
         self._needs_recap = True
@@ -1085,6 +1197,10 @@ class ExplorationSession:
         self._query_task = asyncio.current_task()
         self._turn_model = turn_catalogue_model
         self._turn_selection = (provider, turn_raw_model, turn_effort)
+        limit_fn = getattr(backend, "tool_output_max_bytes", None)
+        self._turn_tool_output_max_bytes = (
+            limit_fn(turn_auth) if callable(limit_fn) else None
+        )
         turn_epoch = self._interrupt_epoch
         try:
             switching_provider = (
@@ -1144,14 +1260,19 @@ class ExplorationSession:
             initialize_session = False
             kernel_notice = ""
             prompt_record_seq = 0
+            prompt_record_events = 0
+            prompt_acked_events: int | None = None
             context_prefix = ""
             turn_prompt = user_text
             prompt = user_text
 
             def prepare_prompt():
                 nonlocal sent_documents, initialize_session, kernel_notice
-                nonlocal prompt_record_seq, context_prefix, turn_prompt, prompt
+                nonlocal prompt_record_seq, prompt_record_events, prompt_acked_events
+                nonlocal context_prefix, turn_prompt, prompt
                 prompt_record_seq = self._record_dirty_seq
+                prompt_record_events = self.workspace.notes.event_count()
+                prompt_acked_events = None
                 document_prefix, sent_documents = (
                     self.document_context(sent=base_sent_documents)
                     if slurm_probe_id is None
@@ -1167,7 +1288,7 @@ class ExplorationSession:
                     context = self.opening_notes()
                     initialize_session = True
                 elif self._record_dirty:
-                    context = self._record_reload_heading() + self.opening_notes()
+                    context, prompt_acked_events = self._dirty_record_context()
 
                 context += document_prefix
                 turn_prefix = ""
@@ -1206,7 +1327,28 @@ class ExplorationSession:
             for attempt in range(2):
                 accepted = False
                 pending_session_id: str | None = None
+                pending_system_persisted = False
                 resume_id = initial_resume_id if attempt == 0 else self._sdk_session_id
+
+                def apply_session_baseline(
+                    session_id: str, system_persisted: bool
+                ) -> dict[str, Any]:
+                    if system_persisted:
+                        self._system_record_events = prompt_record_events
+                        self._acked_record_events = prompt_record_events
+                        self._system_doc_hashes = {
+                            name: _sha256_text(text)
+                            for name, text in sent_documents.items()
+                        }
+                        return {
+                            "system_record_events": self._system_record_events,
+                            "system_doc_hashes": dict(self._system_doc_hashes),
+                        }
+                    if session_id != self._sdk_session_id:
+                        self._system_record_events = None
+                        self._acked_record_events = None
+                        self._system_doc_hashes = {}
+                    return {}
 
                 def commit_prompt_state() -> bool:
                     nonlocal accepted, need_emit_context_reset
@@ -1226,11 +1368,21 @@ class ExplorationSession:
                     if resetting_context:
                         self._sdk_session_id = None
                         self._sent_documents = dict(sent_documents)
+                        self._system_record_events = None
+                        self._acked_record_events = None
+                        self._system_doc_hashes = {}
                         if self.context_usage is not None:
                             need_emit_context_reset = True
                         self.context_usage = None
                     else:
                         self._sent_documents.update(sent_documents)
+                        if (
+                            prompt_acked_events is not None
+                            and self._acked_record_events is not None
+                        ):
+                            self._acked_record_events = max(
+                                self._acked_record_events, prompt_acked_events
+                            )
                     self._active_provider = provider
                     self._owner_provider = provider
                     self._active_model = turn_catalogue_model
@@ -1239,7 +1391,7 @@ class ExplorationSession:
                     return False
 
                 def commit_progress():
-                    nonlocal pending_session_id
+                    nonlocal pending_session_id, pending_system_persisted
                     prev_selection = (
                         self._active_provider,
                         self._active_model,
@@ -1262,13 +1414,18 @@ class ExplorationSession:
                         else {}
                     )
                     if pending_session_id is not None:
+                        baseline_meta = apply_session_baseline(
+                            pending_session_id, pending_system_persisted
+                        )
+                        merged_meta = {**reset_ctx, **baseline_meta}
                         self._track_session_id(
                             pending_session_id,
                             provider,
-                            force_meta=selection_changed or bool(reset_ctx),
-                            extra_meta=reset_ctx,
+                            force_meta=selection_changed or bool(merged_meta),
+                            extra_meta=merged_meta,
                         )
                         pending_session_id = None
+                        pending_system_persisted = False
                     elif selection_changed or reset_ctx:
                         meta_fields: dict[str, Any] = {
                             "provider": provider,
@@ -1322,11 +1479,21 @@ class ExplorationSession:
                             async for event in turn_events:
                                 if isinstance(event, SessionStarted):
                                     if accepted:
+                                        baseline_meta = apply_session_baseline(
+                                            event.session_id,
+                                            event.system_context_persisted,
+                                        )
                                         self._track_session_id(
-                                            event.session_id, provider
+                                            event.session_id,
+                                            provider,
+                                            force_meta=bool(baseline_meta),
+                                            extra_meta=baseline_meta,
                                         )
                                     else:
                                         pending_session_id = event.session_id
+                                        pending_system_persisted = (
+                                            event.system_context_persisted
+                                        )
                                     continue
                                 commit_progress()
                                 await emit_context_reset_if_needed()
@@ -1387,6 +1554,7 @@ class ExplorationSession:
             self._query_task = None
             self._turn_model = None
             self._turn_selection = None
+            self._turn_tool_output_max_bytes = None
             self._is_busy = False
             if self._draining_queries or self._slurm_review_probe_id is not None:
                 self._pending_idle_emit = True

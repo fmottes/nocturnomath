@@ -56,6 +56,7 @@ class SessionStarted:
     """Native provider conversation/thread identifier emitted during a turn."""
 
     session_id: str
+    system_context_persisted: bool = False
 
 
 @dataclass(frozen=True)

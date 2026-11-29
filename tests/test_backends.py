@@ -352,7 +352,7 @@ for line in sys.stdin:
                 auth=auth,
             )
         ]
-        assert SessionStarted("agy-1") in events
+        assert SessionStarted("agy-1", system_context_persisted=True) in events
         assert [e.text for e in events if isinstance(e, TextDelta)] == [
             "part1",
             "part2",

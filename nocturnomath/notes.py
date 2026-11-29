@@ -250,7 +250,14 @@ class ResearchNotes:
         self.evidence_path = self._directory / "evidence.md"
         self.thoughts_path = self._directory / "thoughts.md"
         self._cache: (
-            tuple[int, int, dict[str, EvidenceRecord], dict[str, ThoughtRecord]] | None
+            tuple[
+                int,
+                int,
+                list[dict[str, Any]],
+                dict[str, EvidenceRecord],
+                dict[str, ThoughtRecord],
+            ]
+            | None
         ) = None
         self.migrated = False
         with self._lock:
@@ -279,7 +286,11 @@ class ResearchNotes:
             if not path.exists() or path.read_text(encoding="utf-8") != rendered:
                 write_text(path, rendered)
 
-    def _load(self) -> tuple[dict[str, EvidenceRecord], dict[str, ThoughtRecord]]:
+    def _load_state(
+        self,
+    ) -> tuple[
+        list[dict[str, Any]], dict[str, EvidenceRecord], dict[str, ThoughtRecord]
+    ]:
         stat = self.record_path.stat()
         cached = self._cache
         if (
@@ -287,15 +298,22 @@ class ResearchNotes:
             and cached[0] == stat.st_mtime_ns
             and cached[1] == stat.st_size
         ):
-            return cached[2], cached[3]
+            return cached[2], cached[3], cached[4]
 
+        events: list[dict[str, Any]] = []
         evidence: dict[str, EvidenceRecord] = {}
         thoughts: dict[str, ThoughtRecord] = {}
         with self.record_path.open("r", encoding="utf-8") as handle:
             for line in handle:
                 if stripped := line.strip():
-                    _apply_event(json.loads(stripped), evidence, thoughts)
-        self._cache = (stat.st_mtime_ns, stat.st_size, evidence, thoughts)
+                    item = json.loads(stripped)
+                    events.append(item)
+                    _apply_event(item, evidence, thoughts)
+        self._cache = (stat.st_mtime_ns, stat.st_size, events, evidence, thoughts)
+        return events, evidence, thoughts
+
+    def _load(self) -> tuple[dict[str, EvidenceRecord], dict[str, ThoughtRecord]]:
+        _, evidence, thoughts = self._load_state()
         return evidence, thoughts
 
     def _append_and_apply(
@@ -314,13 +332,21 @@ class ResearchNotes:
             + json.dumps(event, ensure_ascii=False)
             + "\n"
         )
+        prev_events = list(self._cache[2]) if self._cache is not None else None
         self._cache = None
         with self.record_path.open("a", encoding="utf-8") as handle:
             handle.write(line)
             handle.flush()
         _apply_event(event, evidence, thoughts)
-        stat = self.record_path.stat()
-        self._cache = (stat.st_mtime_ns, stat.st_size, evidence, thoughts)
+        if prev_events is not None:
+            stat = self.record_path.stat()
+            self._cache = (
+                stat.st_mtime_ns,
+                stat.st_size,
+                [*prev_events, dict(event)],
+                evidence,
+                thoughts,
+            )
 
     def _is_evidence_path(self, path: Path) -> bool:
         return Path(path).resolve() == self.evidence_path.resolve()
@@ -536,6 +562,50 @@ class ResearchNotes:
                 + "\n"
                 + self._render_md("Thoughts", thoughts, active_only=active_only)
             )
+
+    def event_count(self) -> int:
+        with self._lock:
+            return len(self._load_state()[0])
+
+    def read_since(self, event_offset: int) -> tuple[str, bool]:
+        """Render entries added or struck at/after ``event_offset``; ``is_full`` when falling back."""
+        with self._lock:
+            events, evidence, thoughts = self._load_state()
+            if event_offset <= 0 or event_offset > len(events):
+                return (
+                    self._render_md("Evidence", evidence)
+                    + "\n"
+                    + self._render_md("Thoughts", thoughts),
+                    True,
+                )
+            if event_offset == len(events):
+                return "", False
+            touched_evidence: set[str] = set()
+            touched_thoughts: set[str] = set()
+            for event in events[event_offset:]:
+                op = event.get("op")
+                entry_id = event.get("id")
+                if op in ("add_evidence", "strike_evidence") and isinstance(
+                    entry_id, str
+                ):
+                    touched_evidence.add(entry_id)
+                elif op == "add_thought" and isinstance(entry_id, str):
+                    touched_thoughts.add(entry_id)
+                    for old_id in event.get("replaces") or []:
+                        if isinstance(old_id, str):
+                            touched_thoughts.add(old_id)
+                elif op == "strike_thought" and isinstance(entry_id, str):
+                    touched_thoughts.add(entry_id)
+            sections: list[str] = []
+            if touched_evidence:
+                sub_ev = {k: v for k, v in evidence.items() if k in touched_evidence}
+                if sub_ev:
+                    sections.append(self._render_md("Evidence", sub_ev))
+            if touched_thoughts:
+                sub_th = {k: v for k, v in thoughts.items() if k in touched_thoughts}
+                if sub_th:
+                    sections.append(self._render_md("Thoughts", sub_th))
+            return ("\n".join(sections), False) if sections else ("", False)
 
 
 def migrate_workspace_notes(workspace_or_kb: Path) -> bool:

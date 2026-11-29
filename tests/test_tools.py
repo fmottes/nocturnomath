@@ -907,3 +907,64 @@ async def test_steer_prompt_is_picked_up_before_next_probe_after_verdict(
     assert [p["text"] for p in session.pending_prompts_snapshot()] == [
         "Follow up later"
     ]
+
+
+@pytest.mark.asyncio
+async def test_read_document_line_ranges_and_tool_output_pagination(session):
+    import re
+
+    tools = tools_by_name(session)
+    read_doc = tools["read_document"].handler
+
+    lines = [f"Line {idx:03d}: some markdown content here.\n" for idx in range(1, 31)]
+    session.workspace.save_document("paged.md", "".join(lines), False)
+
+    # Explicit slice without byte cap.
+    sliced = await read_doc({"path": "paged.md", "start_line": 5, "end_line": 7})
+    assert not sliced.get("is_error")
+    text = sliced["content"][0]["text"]
+    assert "Line 005:" in text and "Line 007:" in text
+    assert "Line 004:" not in text and "Line 008:" not in text
+    assert "start_line=8" in text
+
+    # Validation errors.
+    assert (await read_doc({"path": "paged.md", "start_line": 0}))["is_error"]
+    assert (await read_doc({"path": "paged.md", "start_line": 5, "end_line": 3}))[
+        "is_error"
+    ]
+    assert (await read_doc({"path": "paged.md", "start_line": 31}))["is_error"]
+
+    # Automatic pagination when active turn enforces a byte cap (e.g. agy CLI).
+    session._turn_tool_output_max_bytes = 500
+    try:
+        collected: list[str] = []
+        next_start: int | None = None
+        pages = 0
+        while True:
+            args = {"path": "paged.md"}
+            if next_start is not None:
+                args["start_line"] = next_start
+            resp = await read_doc(args)
+            assert not resp.get("is_error")
+            page_text = resp["content"][0]["text"]
+            assert len(page_text.encode("utf-8")) <= 500
+            collected.append(page_text)
+            pages += 1
+            match = re.search(r"start_line=(\d+)", page_text)
+            if not match:
+                break
+            next_start = int(match.group(1))
+        assert pages >= 3
+        joined = "\n".join(collected)
+        for idx in range(1, 31):
+            assert f"Line {idx:03d}:" in joined
+
+        # Single unwrapped line exceeding budget stays bounded and does not fail.
+        session.workspace.save_document("single_long.md", "X" * 2000, False)
+        long_resp = await read_doc({"path": "single_long.md"})
+        assert not long_resp.get("is_error")
+        long_text = long_resp["content"][0]["text"]
+        assert len(long_text.encode("utf-8")) <= 500
+        assert "[line truncated]" in long_text
+    finally:
+        session._turn_tool_output_max_bytes = None

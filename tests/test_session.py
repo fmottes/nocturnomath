@@ -1493,7 +1493,7 @@ async def test_session_splits_context_prefix_for_context_prefix_backend(session)
 
 
 @pytest.mark.asyncio
-async def test_google_acp_oversized_history_resume_and_compaction_rebuild_cleanly(
+async def test_google_acp_preserves_session_with_deltas_and_rebuilds_only_on_oversized_delta(
     session, tmp_path, monkeypatch
 ):
     import os
@@ -1503,7 +1503,7 @@ async def test_google_acp_oversized_history_resume_and_compaction_rebuild_cleanl
 
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
-    monkeypatch.setattr("nocturnomath.backends.google.AGY_PROMPT_MAX_BYTES", 120)
+    monkeypatch.setattr("nocturnomath.backends.google.AGY_PROMPT_MAX_BYTES", 600)
 
     log_path = tmp_path / "agy_session_flow.json"
     count_path = tmp_path / "agy_session_count.txt"
@@ -1547,7 +1547,10 @@ for line in sys.stdin:
     os.chmod(fake_agy, 0o755)
 
     session.workspace.notes.add_evidence("Temp = 4 K.", ["S000/P001/output.txt"])
-    (session.workspace.documents_path / "inputs.md").write_text("# Inputs\n")
+    session.workspace.notes.add_evidence("Pressure = 1 bar.", ["S000/P002/output.txt"])
+    (session.workspace.documents_path / "inputs.md").write_text(
+        "# Inputs\n" + ("param = 1\n" * 80)
+    )
 
     session.backends["google"] = GoogleBackend(cli_path=fake_agy)
     session.auth.set("google", "cli", None)
@@ -1564,38 +1567,112 @@ for line in sys.stdin:
         )
     )
 
-    # Turn 1: fresh session/new.
+    # 1. Turn 1: fresh session/new carries >600B opening record + inputs.md in systemPrompt.append.
     assert await session.query("first") is True
     assert session._sdk_session_id == "agy-1"
 
-    # History resume: oversized opening notes trigger clean rebuild via session/new.
+    # 2. History resume with unchanged record + doc stays on agy-1 without resending either.
+    resumed = session.resume_session(session.workspace.session_id)
+    assert resumed["context_restored"] is True
+    assert await session.query("after clean resume") is True
+    assert session._sdk_session_id == "agy-1"
+    assert system_messages == []
+
+    # 3. Strike E001 then History resume: stays on agy-1, sends only E001 delta inline.
+    session.workspace.notes.strike_evidence("E001")
     session.resume_session(session.workspace.session_id)
-    assert await session.query("after resume") is True
+    assert await session.query("after strike resume") is True
+    assert session._sdk_session_id == "agy-1"
+
+    # 4. Add E003 then compact reload: stays on agy-1, sends only E001+E003 delta (not E002 or inputs.md).
+    session.workspace.notes.add_evidence("Field = 2 T.", ["S000/P003/output.txt"])
+    session.mark_record_dirty(reason="compaction")
+    assert await session.query("after compact") is True
+    assert session._sdk_session_id == "agy-1"
+    assert system_messages == []
+
+    # 5. Add oversized new document (>600B): triggers clean rebuild onto agy-2 via session/new.
+    (session.workspace.documents_path / "huge.md").write_text("# Huge\n" + ("y" * 700))
+    assert await session.query("with huge doc") is True
     assert session._sdk_session_id == "agy-2"
     assert any("input size limits" in msg for msg in system_messages)
 
-    # Post-compaction reload: oversized record reload also rebuilds cleanly via session/new.
-    session.mark_record_dirty(reason="compaction")
-    assert await session.query("after compact") is True
-    assert session._sdk_session_id == "agy-3"
-
     records = json.loads(log_path.read_text())
     resumes = [r for r in records if r["method"] == "session/resume"]
-    assert resumes == []
-
-    news = [r for r in records if r["method"] == "session/new"]
-    assert [r["sessionId"] for r in news] == ["agy-1", "agy-2", "agy-3"]
-    for idx, entry in enumerate(news):
-        appended = entry["meta"]["antigravity"]["systemPrompt"]["append"]
-        assert appended.count("# Evidence") == 1
-        assert appended.count("### inputs.md\n\n# Inputs\n") == 1
-        if idx >= 1:
-            assert "Me: first" in appended
-        if idx == 2:
-            assert "Me: after resume" in appended
+    assert [r["sessionId"] for r in resumes] == ["agy-1", "agy-1", "agy-1"]
+    assert all("antigravity" not in r["meta"] for r in resumes)
 
     prompts = [r for r in records if r["method"] == "session/prompt"]
-    assert [r["sessionId"] for r in prompts] == ["agy-1", "agy-2", "agy-3"]
-    assert prompts[0]["text"].endswith("first")
-    assert prompts[1]["text"].endswith("after resume")
-    assert prompts[2]["text"].endswith("after compact")
+    assert [r["sessionId"] for r in prompts] == [
+        "agy-1",
+        "agy-1",
+        "agy-1",
+        "agy-1",
+        "agy-2",
+    ]
+    assert "# Evidence" not in prompts[1]["text"]
+    assert "inputs.md" not in prompts[1]["text"]
+    assert "## E001" in prompts[2]["text"] and "<del>" in prompts[2]["text"]
+    assert "## E002" not in prompts[2]["text"]
+    assert "inputs.md" not in prompts[2]["text"]
+    assert "## E003" in prompts[3]["text"] and "Field = 2 T." in prompts[3]["text"]
+    assert "## E002" not in prompts[3]["text"]
+    assert "inputs.md" not in prompts[3]["text"]
+    assert prompts[4]["text"].endswith("with huge doc")
+
+    news = [r for r in records if r["method"] == "session/new"]
+    assert [r["sessionId"] for r in news] == ["agy-1", "agy-2"]
+    rebuilt_sys = news[1]["meta"]["antigravity"]["systemPrompt"]["append"]
+    assert "Field = 2 T." in rebuilt_sys
+    assert "### huge.md" in rebuilt_sys
+    assert "### inputs.md" in rebuilt_sys
+    assert "Me: first" in rebuilt_sys
+
+
+@pytest.mark.asyncio
+async def test_steer_defers_oversized_updates_when_tool_output_capped(session):
+    steered_texts: list[str] = []
+
+    class CappedSteerBackend(FakeBackend):
+        def tool_output_max_bytes(self, _auth):
+            return 450
+
+        async def run_turn(self, prompt, *, tools, **kwargs):
+            self.calls.append(
+                TurnCall(
+                    prompt=prompt,
+                    system_prompt=kwargs["system_prompt"],
+                    model=kwargs["model"],
+                    effort=kwargs["effort"],
+                    auth=kwargs["auth"],
+                    resume_session_id=kwargs.get("resume_session_id"),
+                    workspace_path=kwargs["workspace_path"],
+                )
+            )
+            yield SessionStarted("sdk-capped")
+            if len(self.calls) == 1:
+                by_name = {spec.name: spec for spec in tools}
+                session.enqueue_prompt("Focus on the new report", mode="steer")
+                session.workspace.create_document("BigReport", "B" * 800)
+                steered = await by_name["run"].handler(
+                    {"code": "x = 1", "expected": "1"}
+                )
+                assert not steered.get("is_error")
+                steered_texts.append(steered["content"][0]["text"])
+            yield TextBlockDone("ok")
+            yield TurnResult()
+
+    backend = attach_backend(session, CappedSteerBackend())
+    assert await session.query("Start") is True
+    assert len(steered_texts) == 1
+    assert len(steered_texts[0].encode("utf-8")) <= 450
+    assert "BigReport.md" in steered_texts[0]
+    assert "read_document" in steered_texts[0]
+    assert "BBBBBBBB" not in steered_texts[0]
+    assert "Focus on the new report" in steered_texts[0]
+    assert "BigReport.md" not in session._sent_documents
+
+    # Next turn delivers the deferred document automatically in full.
+    assert await session.query("Next turn") is True
+    assert "### BigReport.md" in backend.calls[-1].prompt
+    assert "B" * 800 in backend.calls[-1].prompt

@@ -1034,15 +1034,90 @@ def build_tools(session: "ExplorationSession"):
     @tool(
         "read_document",
         "Read one Markdown document by its path relative to .nocturnomath/documents/, "
-        "including documents excluded from automatic message context.",
-        {"path": str},
+        "including documents excluded from automatic message context. Optional 1-based "
+        "inclusive start_line and end_line read a slice of large documents.",
+        {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "start_line": {"type": "integer"},
+                "end_line": {"type": "integer"},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
     )
     async def read_document(args):
+        start_line = args.get("start_line")
+        end_line = args.get("end_line")
+        if start_line is not None and start_line < 1:
+            return _failure("start_line must be >= 1.")
+        if end_line is not None and end_line < 1:
+            return _failure("end_line must be >= 1.")
+        if start_line is not None and end_line is not None and end_line < start_line:
+            return _failure("end_line must be >= start_line.")
         try:
             document = session.workspace.read_document(args["path"])
         except (ValueError, OSError) as exc:
             return _failure(str(exc))
-        return _text_result(f"{document['path']}\n\n{document['content']}")
+        header = f"{document['path']}\n\n"
+        content = document["content"]
+        max_bytes = session._turn_tool_output_max_bytes
+        if start_line is None and end_line is None:
+            full = header + content
+            if max_bytes is None or len(full.encode("utf-8")) <= max_bytes:
+                return _text_result(full)
+        lines = content.splitlines(keepends=True)
+        total = len(lines)
+        if total == 0:
+            if start_line is not None and start_line > 1:
+                return _failure("Document is empty.")
+            return _text_result(header)
+        start = start_line or 1
+        if start > total:
+            return _failure(
+                f"start_line {start} exceeds document length ({total} lines)."
+            )
+        target_end = min(end_line, total) if end_line is not None else total
+        if max_bytes is None:
+            chunk = "".join(lines[start - 1 : target_end])
+            actual_end = target_end
+        else:
+            footer_reserve = 160
+            header_bytes = len(header.encode("utf-8"))
+            body_budget = max(128, max_bytes - header_bytes - footer_reserve)
+            selected: list[str] = []
+            used_bytes = 0
+            actual_end = start - 1
+            for idx in range(start - 1, target_end):
+                line_text = lines[idx]
+                line_len = len(line_text.encode("utf-8"))
+                if selected and used_bytes + line_len > body_budget:
+                    break
+                if not selected and line_len > body_budget:
+                    suffix = " [line truncated]\n"
+                    slice_budget = max(16, body_budget - len(suffix.encode("utf-8")))
+                    clipped = line_text.encode("utf-8")[:slice_budget].decode(
+                        "utf-8", errors="ignore"
+                    )
+                    selected.append(clipped.rstrip("\r\n") + suffix)
+                    actual_end = idx + 1
+                    break
+                selected.append(line_text)
+                used_bytes += line_len
+                actual_end = idx + 1
+            chunk = "".join(selected)
+        sep = "" if not chunk or chunk.endswith("\n") else "\n"
+        if actual_end < total:
+            footer = (
+                f"{sep}\n[Showing lines {start}-{actual_end} of {total}. "
+                f"Call read_document with start_line={actual_end + 1} to continue.]"
+            )
+        elif start > 1 or end_line is not None:
+            footer = f"{sep}\n[Showing lines {start}-{actual_end} of {total}.]"
+        else:
+            footer = ""
+        return _text_result(header + chunk + footer)
 
     return [
         run,

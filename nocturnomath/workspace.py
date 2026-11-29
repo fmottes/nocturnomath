@@ -144,6 +144,27 @@ class Workspace:
             + "\n---\n\n"
         )
 
+    def opening_notes_since(self, event_offset: int) -> tuple[str, bool]:
+        body, is_full = self.notes.read_since(event_offset)
+        if not body:
+            return "", False
+        if is_full:
+            return (
+                "Scientific record (struck entries are invalid; thoughts are interpretations, "
+                "not observations). Relative links are based in .nocturnomath/kb/.\n\n"
+                + body
+                + "\n---\n\n",
+                True,
+            )
+        return (
+            "Scientific record updates since this session's initial record "
+            "(struck entries are invalid and supersede earlier copies; thoughts are "
+            "interpretations, not observations). Relative links are based in .nocturnomath/kb/.\n\n"
+            + body
+            + "\n---\n\n",
+            False,
+        )
+
     def probe_path(self, probe_id: str) -> Path:
         """Resolve a persisted probe or retry directory such as ``S001/P001``."""
         match = re.fullmatch(r"(S\d{3,})/(P\d{3,})(?:/(A\d{3,}))?", probe_id)
@@ -581,6 +602,29 @@ class Workspace:
             if (sdk_id is not None or not sdk_id_allowed) and model is not None:
                 break
         return owner_provider, sdk_id, model, effort
+
+    @staticmethod
+    def session_system_baseline(
+        records: list[dict[str, Any]], sdk_id: str
+    ) -> tuple[int | None, dict[str, str]]:
+        """Return ``(system_record_events, system_doc_hashes)`` persisted for ``sdk_id``."""
+        for record in reversed(records):
+            if record.get("kind") != "meta" or record.get("sdk_session_id") != sdk_id:
+                continue
+            ev = record.get("system_record_events")
+            if isinstance(ev, int) and not isinstance(ev, bool) and ev >= 0:
+                raw_hashes = record.get("system_doc_hashes")
+                doc_hashes = (
+                    {
+                        k: v
+                        for k, v in raw_hashes.items()
+                        if isinstance(k, str) and isinstance(v, str)
+                    }
+                    if isinstance(raw_hashes, dict)
+                    else {}
+                )
+                return ev, doc_hashes
+        return None, {}
 
     @classmethod
     def sdk_session_info(

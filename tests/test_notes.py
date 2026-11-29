@@ -225,3 +225,31 @@ def test_edge_cases_defensive_copies_crlf_orphan_strike_and_missing_newline(tmp_
     notes.evidence_path.write_text("# Evidence\n\ncorrupted\n", encoding="utf-8")
     reopened = ResearchNotes(kb)
     assert "## E002" in reopened.evidence_path.read_text(encoding="utf-8")
+
+
+def test_notes_event_count_and_incremental_read_since(tmp_path):
+    notes = ResearchNotes(tmp_path / "kb")
+    assert notes.event_count() == 0
+    assert notes.read_since(0) == (notes.read(), True)
+
+    notes.add_evidence("First observation.", ["[s1](s1)"])
+    notes.add_evidence("Second observation.", ["[s2](s2)"])
+    notes.add_thought("Initial model [E001].", [])
+    baseline = notes.event_count()
+    assert baseline == 3
+    assert notes.read_since(baseline) == ("", False)
+
+    # Strike E001 and replace T001 with T002; E002 is untouched and must be omitted from delta.
+    notes.strike_evidence("E001")
+    notes.add_thought("Revised model [E002].", ["T001"])
+    delta, is_full = notes.read_since(baseline)
+    assert is_full is False
+    assert "## E001" in delta and "<del>" in delta
+    assert "## E002" not in delta
+    assert "## T001" in delta and "Replaced by [T002]" in delta
+    assert "## T002" in delta and "Revised model" in delta
+
+    # Out-of-bounds offset falls back to full record safely.
+    full_text, fallback_full = notes.read_since(999)
+    assert fallback_full is True
+    assert "## E002" in full_text
