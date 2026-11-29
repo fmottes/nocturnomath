@@ -34,6 +34,10 @@ def package_version() -> str:
 class SessionResumeError(RuntimeError):
     """Raised when a saved native provider session/thread cannot be resumed."""
 
+    def __init__(self, message: str, *, user_message: str | None = None):
+        super().__init__(message)
+        self.user_message = user_message
+
 
 @dataclass(frozen=True)
 class ModelSpec:

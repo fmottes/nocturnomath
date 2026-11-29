@@ -1499,3 +1499,160 @@ for line in sys.stdin:
         "window_tokens": None,
         "model": "gemini-4-carbon",
     }
+
+
+@pytest.mark.asyncio
+async def test_google_acp_routes_opening_context_and_avoids_resume_duplication(
+    tmp_path, monkeypatch
+):
+    log_path = tmp_path / "agy_routing_log.json"
+    fake_agy = _write_fake_cli(
+        tmp_path / "agy_routing",
+        f"""
+import json, os, sys
+log_file = {str(log_path)!r}
+records = json.loads(open(log_file).read()) if os.path.exists(log_file) else []
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif method in ("session/new", "session/resume"):
+        sid = params.get("sessionId") or "agy-ctx-1"
+        records.append({{"method": method, "meta": params.get("_meta")}})
+        open(log_file, "w").write(json.dumps(records))
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": sid}}}}), flush=True)
+    elif method == "session/set_model":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}), flush=True)
+    elif method == "session/prompt":
+        prompt_text = params["prompt"][0]["text"]
+        records.append({{"method": method, "text": prompt_text}})
+        open(log_file, "w").write(json.dumps(records))
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn", "usage": {{"inputTokens": 100}}}}}}), flush=True)
+""",
+    )
+    backend = GoogleBackend(cli_path=fake_agy)
+    cli_auth = ProviderAuth("google", "cli")
+
+    from nocturnomath.backends.google import _combine_system_prompt
+
+    assert _combine_system_prompt("   ", "") is None
+    assert _combine_system_prompt("Sys", "") == "Sys"
+
+    # 1. session/new receives system_prompt + context_prefix in systemPrompt.append, prompt="hello".
+    async for _ in backend.run_turn(
+        "hello",
+        system_prompt="Sys",
+        tools=[],
+        workspace_path=tmp_path,
+        model="gemini-4-carbon",
+        effort="high",
+        auth=cli_auth,
+        context_prefix="Scientific record\n---\n\n",
+    ):
+        pass
+
+    # 2. session/resume with empty context_prefix omits antigravity systemPrompt.append.
+    async for _ in backend.run_turn(
+        "follow up",
+        system_prompt="Sys",
+        tools=[],
+        workspace_path=tmp_path,
+        model="gemini-4-carbon",
+        effort="high",
+        auth=cli_auth,
+        resume_session_id="agy-ctx-1",
+        context_prefix="",
+    ):
+        pass
+
+    # 3. session/resume with small context_prefix keeps it inline in session/prompt.
+    small_ctx = "### doc.md\n\nshort\n\n---\n\n"
+    async for _ in backend.run_turn(
+        "check doc",
+        system_prompt="Sys",
+        tools=[],
+        workspace_path=tmp_path,
+        model="gemini-4-carbon",
+        effort="high",
+        auth=cli_auth,
+        resume_session_id="agy-ctx-1",
+        context_prefix=small_ctx,
+    ):
+        pass
+
+    # 4. session/resume with oversized UTF-8 context_prefix raises SessionResumeError cleanly before spawning agy.
+    monkeypatch.setattr("nocturnomath.backends.google.AGY_PROMPT_MAX_BYTES", 80)
+    big_ctx = "### large.md\n\n" + ("α" * 35) + "\n\n---\n\n"
+    assert len(big_ctx + "big reload") <= 80
+    assert len((big_ctx + "big reload").encode("utf-8")) > 80
+    with pytest.raises(SessionResumeError) as exc_info:
+        async for _ in backend.run_turn(
+            "big reload",
+            system_prompt="Sys",
+            tools=[],
+            workspace_path=tmp_path,
+            model="gemini-4-carbon",
+            effort="high",
+            auth=cli_auth,
+            resume_session_id="agy-ctx-1",
+            context_prefix=big_ctx,
+        ):
+            pass
+    assert exc_info.value.user_message is not None
+    assert "input size limits" in exc_info.value.user_message
+
+    # 5. compact() resumes without re-appending system_prompt.
+    await backend.compact(
+        system_prompt="Sys",
+        tools=[],
+        workspace_path=tmp_path,
+        model="gemini-4-carbon",
+        effort="high",
+        auth=cli_auth,
+        resume_session_id="agy-ctx-1",
+    )
+
+    records = json.loads(log_path.read_text())
+    assert records == [
+        {
+            "method": "session/new",
+            "meta": {
+                "disableBuiltInTools": True,
+                "antigravity": {
+                    "systemPrompt": {"append": "Sys\n\nScientific record\n---"}
+                },
+            },
+        },
+        {"method": "session/prompt", "text": "hello"},
+        {"method": "session/resume", "meta": {"disableBuiltInTools": True}},
+        {"method": "session/prompt", "text": "follow up"},
+        {"method": "session/resume", "meta": {"disableBuiltInTools": True}},
+        {"method": "session/prompt", "text": small_ctx + "check doc"},
+        {"method": "session/resume", "meta": {"disableBuiltInTools": True}},
+        {"method": "session/prompt", "text": "/compact"},
+    ]
+
+    # Direct HTTP API path prepends context_prefix back onto the prompt.
+    seen_http_prompts: list[str] = []
+
+    async def fake_http_turn(prompt, **_kwargs):
+        seen_http_prompts.append(prompt)
+        yield SessionStarted("http-1")
+        yield TurnResult()
+
+    with patch("nocturnomath.backends.google.run_google_http_turn", fake_http_turn):
+        async for _ in backend.run_turn(
+            "hello",
+            system_prompt="Sys",
+            tools=[],
+            workspace_path=tmp_path,
+            model="gemini-4-carbon",
+            effort="high",
+            auth=ProviderAuth.interactive("google", "api_key", "AIza-test"),
+            context_prefix="ctx\n\n",
+        ):
+            pass
+    assert seen_http_prompts == ["ctx\n\nhello"]

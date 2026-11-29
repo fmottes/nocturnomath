@@ -1144,39 +1144,44 @@ class ExplorationSession:
             initialize_session = False
             kernel_notice = ""
             prompt_record_seq = 0
+            context_prefix = ""
+            turn_prompt = user_text
             prompt = user_text
 
             def prepare_prompt():
                 nonlocal sent_documents, initialize_session, kernel_notice
-                nonlocal prompt_record_seq, prompt
+                nonlocal prompt_record_seq, context_prefix, turn_prompt, prompt
                 prompt_record_seq = self._record_dirty_seq
                 document_prefix, sent_documents = (
                     self.document_context(sent=base_sent_documents)
                     if slurm_probe_id is None
                     else ("", {})
                 )
-                prefix = ""
+                context = ""
                 resume_prefix = turn_resume_prefix
                 initialize_session = False
                 if resume_prefix:
-                    prefix = self.opening_notes() + resume_prefix
+                    context = self.opening_notes() + resume_prefix
                     initialize_session = True
                 elif not self._session_initialized or resetting_context:
-                    prefix = self.opening_notes()
+                    context = self.opening_notes()
                     initialize_session = True
                 elif self._record_dirty:
-                    prefix = self._record_reload_heading() + self.opening_notes()
+                    context = self._record_reload_heading() + self.opening_notes()
 
-                prefix += document_prefix
+                context += document_prefix
+                turn_prefix = ""
                 if self._pending_verdict is not None:
-                    prefix += (
+                    turn_prefix += (
                         f"Probe {self._pending_verdict_probe_id} still needs a verdict "
                         f"against its prediction: {self._pending_verdict}. "
                         "Call verdict before starting another probe.\n\n"
                     )
                 kernel_notice = self._kernel_notice
-                prefix += kernel_notice
-                prompt = prefix + user_text if prefix else user_text
+                turn_prefix += kernel_notice
+                context_prefix = context
+                turn_prompt = turn_prefix + user_text if turn_prefix else user_text
+                prompt = context_prefix + turn_prompt if context_prefix else turn_prompt
 
             prepare_prompt()
             await self.emit("status_change", status="thinking")
@@ -1295,21 +1300,24 @@ class ExplorationSession:
 
                 try:
                     self._commit_turn_accepted = commit_progress
+                    turn_kwargs: dict[str, Any] = {
+                        "system_prompt": build_system_prompt(self.exploration_prompt),
+                        "tools": turn_tools,
+                        "workspace_path": self.workspace_path,
+                        "model": turn_raw_model,
+                        "effort": turn_effort,
+                        "auth": turn_auth,
+                        "resume_session_id": resume_id,
+                        "tool_timeout_s": tool_timeout_s,
+                    }
+                    if getattr(backend, "accepts_context_prefix", False):
+                        sent_prompt = turn_prompt
+                        turn_kwargs["context_prefix"] = context_prefix
+                    else:
+                        sent_prompt = prompt
                     try:
                         async with aclosing(
-                            backend.run_turn(
-                                prompt,
-                                system_prompt=build_system_prompt(
-                                    self.exploration_prompt
-                                ),
-                                tools=turn_tools,
-                                workspace_path=self.workspace_path,
-                                model=turn_raw_model,
-                                effort=turn_effort,
-                                auth=turn_auth,
-                                resume_session_id=resume_id,
-                                tool_timeout_s=tool_timeout_s,
-                            )
+                            backend.run_turn(sent_prompt, **turn_kwargs)
                         ) as turn_events:
                             async for event in turn_events:
                                 if isinstance(event, SessionStarted):
@@ -1345,7 +1353,8 @@ class ExplorationSession:
                         )
                         await self.emit(
                             "system_message",
-                            text="Original provider session was unavailable; rebuilt context from the saved transcript.",
+                            text=exc.user_message
+                            or "Original provider session was unavailable; rebuilt context from the saved transcript.",
                         )
                         turn_resume_prefix = self._resume_prefix
                         base_sent_documents = {}

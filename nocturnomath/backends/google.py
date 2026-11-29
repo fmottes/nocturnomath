@@ -50,6 +50,7 @@ logger = logging.getLogger("nocturnomath.backends.google")
 AGY_CLI_NAME = "agy.exe" if sys.platform == "win32" else "agy"
 DISCOVERY_TIMEOUT_S = 15.0
 COMPACT_TIMEOUT_S = 600.0
+AGY_PROMPT_MAX_BYTES = 160_000
 _EFFORT_SUFFIX_RE = re.compile(rf"^(gemini-.+)-({'|'.join(EFFORT_LEVELS)})$")
 _EFFORT_LABEL_RE = re.compile(r"\s*\((Low|Medium|High|XHigh|Max|Ultra)\)\s*$")
 _AGY_EXECUTOR_ERROR_PREFIXES = (
@@ -182,11 +183,20 @@ def _mcp_server_entry(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _combine_system_prompt(base: str | None, extra: str | None = None) -> str | None:
+    base_text = base if base and base.strip() else None
+    extra_text = extra.strip() if extra and extra.strip() else None
+    if base_text and extra_text:
+        return f"{base_text.rstrip()}\n\n{extra_text}"
+    return base_text or extra_text
+
+
 class GoogleBackend:
     """Drive Google Gemini via direct HTTP REST API or the local ``agy acp`` server."""
 
     provider: ProviderId = "google"
     uses_compact_hook: bool = False
+    accepts_context_prefix: bool = True
 
     def __init__(
         self,
@@ -338,17 +348,17 @@ class GoogleBackend:
         client: JsonRpcClient,
         *,
         cwd: str,
-        system_prompt: str,
+        system_prompt: str | None,
         mcp_servers: list[dict[str, Any]],
         resume_session_id: str | None = None,
     ) -> str:
+        meta: dict[str, Any] = {"disableBuiltInTools": True}
+        if system_prompt:
+            meta["antigravity"] = {"systemPrompt": {"append": system_prompt}}
         session_params: dict[str, Any] = {
             "cwd": cwd,
             "mcpServers": mcp_servers,
-            "_meta": {
-                "disableBuiltInTools": True,
-                "antigravity": {"systemPrompt": {"append": system_prompt}},
-            },
+            "_meta": meta,
         }
         if resume_session_id:
             try:
@@ -497,12 +507,14 @@ class GoogleBackend:
         auth: ProviderAuth,
         resume_session_id: str | None = None,
         tool_timeout_s: int = DEFAULT_TOOL_TIMEOUT_S,
+        context_prefix: str = "",
     ) -> AsyncIterator[TurnEvent]:
         api_key = auth.direct_api_key()
         if api_key is not None:
+            full_prompt = f"{context_prefix}{prompt}" if context_prefix else prompt
             async with aclosing(
                 run_google_http_turn(
-                    prompt,
+                    full_prompt,
                     api_key=api_key,
                     system_prompt=system_prompt,
                     tools=tools,
@@ -526,6 +538,26 @@ class GoogleBackend:
             for spec in tools
             for name in (spec.name, f"mcp_explore_{spec.name}", f"explore/{spec.name}")
         }
+        if resume_session_id is None:
+            session_system_prompt = _combine_system_prompt(
+                system_prompt, context_prefix
+            )
+            turn_prompt = prompt
+        else:
+            combined_prompt = f"{context_prefix}{prompt}" if context_prefix else prompt
+            if (
+                context_prefix.strip()
+                and len(combined_prompt.encode("utf-8")) > AGY_PROMPT_MAX_BYTES
+            ):
+                raise SessionResumeError(
+                    "Resumed Antigravity session context exceeds the prompt byte limit and must rebuild.",
+                    user_message=(
+                        "Rebuilt Antigravity session with the updated record and "
+                        "transcript recap to stay within input size limits."
+                    ),
+                )
+            session_system_prompt = None
+            turn_prompt = combined_prompt
         async with McpToolBridge(tools) as bridge:
             mcp_servers = [_mcp_server_entry(bridge.stdio_server_config())]
             async with self._acp_session(
@@ -537,7 +569,7 @@ class GoogleBackend:
                     session_id = await self._open_session(
                         client,
                         cwd=isolated_cwd,
-                        system_prompt=system_prompt,
+                        system_prompt=session_system_prompt,
                         mcp_servers=mcp_servers,
                         resume_session_id=resume_session_id,
                     )
@@ -549,7 +581,7 @@ class GoogleBackend:
                         "session/prompt",
                         {
                             "sessionId": session_id,
-                            "prompt": [{"type": "text", "text": prompt}],
+                            "prompt": [{"type": "text", "text": turn_prompt}],
                         },
                         disconnect_message="Antigravity ACP disconnected before receiving prompt.",
                     )
@@ -682,7 +714,7 @@ class GoogleBackend:
                     await self._open_session(
                         client,
                         cwd=isolated_cwd,
-                        system_prompt=system_prompt,
+                        system_prompt=None,
                         mcp_servers=[],
                         resume_session_id=resume_session_id,
                     )

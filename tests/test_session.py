@@ -1414,3 +1414,188 @@ async def test_interrupted_probe_not_resurrected_and_unsolicited_tool_cancel_spa
     resumed_after_stale = session.resume_session("S001")
     assert resumed_after_stale["context_restored"] is False
     assert session.can_compact is False
+
+
+@pytest.mark.asyncio
+async def test_session_splits_context_prefix_for_context_prefix_backend(session):
+    session.workspace.notes.add_evidence("Temp = 4 K.", ["S000/P001/output.txt"])
+    (session.workspace.documents_path / "inputs.md").write_text("# Inputs\n")
+
+    class ContextPrefixBackend:
+        provider = "google"
+        uses_compact_hook = False
+        accepts_context_prefix = True
+
+        def __init__(self):
+            self.calls: list[dict[str, Any]] = []
+
+        async def discover_models(self, auth):
+            return []
+
+        async def discover_models_staged(self, auth):
+            return [], lambda: None
+
+        async def run_turn(
+            self,
+            prompt,
+            *,
+            system_prompt,
+            tools,
+            workspace_path,
+            model,
+            effort,
+            auth,
+            resume_session_id=None,
+            tool_timeout_s=660,
+            context_prefix="",
+        ):
+            self.calls.append(
+                {
+                    "prompt": prompt,
+                    "context_prefix": context_prefix,
+                    "resume_session_id": resume_session_id,
+                    "system_prompt": system_prompt,
+                }
+            )
+            if resume_session_id == "stale-agy":
+                raise SessionResumeError("Session not found")
+            yield SessionStarted("agy-live")
+            yield TextBlockDone("ok")
+            yield TurnResult()
+
+    backend = ContextPrefixBackend()
+    session.backends["google"] = backend
+    session.model_providers = {"gemini-4-carbon": "google"}
+    session.model_raw_ids = {"gemini-4-carbon": "gemini-4-carbon"}
+    session.model = "gemini-4-carbon"
+
+    # Turn 1: opening_notes + document go in context_prefix; prompt holds kernel notice + user_text.
+    assert await session.query("first question") is True
+    first = backend.calls[-1]
+    assert "# Evidence" in first["context_prefix"]
+    assert "Temp = 4 K." in first["context_prefix"]
+    assert "### inputs.md\n\n# Inputs\n" in first["context_prefix"]
+    assert "# Evidence" not in first["prompt"]
+    assert "### inputs.md" not in first["prompt"]
+    assert first["prompt"].endswith("first question")
+    assert "Kernel " in first["prompt"]
+
+    # Turn 2: simulate stale resume ID triggering SessionResumeError rebuild.
+    session._sdk_session_id = "stale-agy"
+    assert await session.query("second question") is True
+    assert len(backend.calls) == 3
+    rebuilt = backend.calls[-1]
+    assert rebuilt["resume_session_id"] is None
+    assert "# Evidence" in rebuilt["context_prefix"]
+    assert "Me: first question" in rebuilt["context_prefix"]
+    assert "### inputs.md\n\n# Inputs\n" in rebuilt["context_prefix"]
+    assert rebuilt["prompt"] == "second question"
+
+
+@pytest.mark.asyncio
+async def test_google_acp_oversized_history_resume_and_compaction_rebuild_cleanly(
+    session, tmp_path, monkeypatch
+):
+    import os
+    import sys
+
+    from nocturnomath.backends import GoogleBackend
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.setattr("nocturnomath.backends.google.AGY_PROMPT_MAX_BYTES", 120)
+
+    log_path = tmp_path / "agy_session_flow.json"
+    count_path = tmp_path / "agy_session_count.txt"
+    fake_agy = tmp_path / "agy_flow"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        f"""
+import json, os, sys
+log_file = {str(log_path)!r}
+count_file = {str(count_path)!r}
+records = json.loads(open(log_file).read()) if os.path.exists(log_file) else []
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif method == "session/new":
+        idx = int(open(count_file).read()) + 1 if os.path.exists(count_file) else 1
+        open(count_file, "w").write(str(idx))
+        sid = f"agy-{{idx}}"
+        records.append({{"method": method, "sessionId": sid, "meta": params.get("_meta")}})
+        open(log_file, "w").write(json.dumps(records))
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": sid}}}}), flush=True)
+    elif method == "session/resume":
+        sid = params["sessionId"]
+        records.append({{"method": method, "sessionId": sid, "meta": params.get("_meta")}})
+        open(log_file, "w").write(json.dumps(records))
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": sid}}}}), flush=True)
+    elif method == "session/set_model":
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}}), flush=True)
+    elif method == "session/prompt":
+        records.append({{"method": method, "sessionId": params["sessionId"], "text": params["prompt"][0]["text"]}})
+        open(log_file, "w").write(json.dumps(records))
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": params["sessionId"], "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "ok"}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn", "usage": {{"inputTokens": 50}}}}}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_agy, 0o755)
+
+    session.workspace.notes.add_evidence("Temp = 4 K.", ["S000/P001/output.txt"])
+    (session.workspace.documents_path / "inputs.md").write_text("# Inputs\n")
+
+    session.backends["google"] = GoogleBackend(cli_path=fake_agy)
+    session.auth.set("google", "cli", None)
+    session.model_providers = {"gemini-4-carbon": "google"}
+    session.model_raw_ids = {"gemini-4-carbon": "gemini-4-carbon"}
+    session.model = "gemini-4-carbon"
+
+    system_messages: list[str] = []
+    session.subscribe(
+        lambda kind, payload: (
+            system_messages.append(payload["text"])
+            if kind == "system_message"
+            else None
+        )
+    )
+
+    # Turn 1: fresh session/new.
+    assert await session.query("first") is True
+    assert session._sdk_session_id == "agy-1"
+
+    # History resume: oversized opening notes trigger clean rebuild via session/new.
+    session.resume_session(session.workspace.session_id)
+    assert await session.query("after resume") is True
+    assert session._sdk_session_id == "agy-2"
+    assert any("input size limits" in msg for msg in system_messages)
+
+    # Post-compaction reload: oversized record reload also rebuilds cleanly via session/new.
+    session.mark_record_dirty(reason="compaction")
+    assert await session.query("after compact") is True
+    assert session._sdk_session_id == "agy-3"
+
+    records = json.loads(log_path.read_text())
+    resumes = [r for r in records if r["method"] == "session/resume"]
+    assert resumes == []
+
+    news = [r for r in records if r["method"] == "session/new"]
+    assert [r["sessionId"] for r in news] == ["agy-1", "agy-2", "agy-3"]
+    for idx, entry in enumerate(news):
+        appended = entry["meta"]["antigravity"]["systemPrompt"]["append"]
+        assert appended.count("# Evidence") == 1
+        assert appended.count("### inputs.md\n\n# Inputs\n") == 1
+        if idx >= 1:
+            assert "Me: first" in appended
+        if idx == 2:
+            assert "Me: after resume" in appended
+
+    prompts = [r for r in records if r["method"] == "session/prompt"]
+    assert [r["sessionId"] for r in prompts] == ["agy-1", "agy-2", "agy-3"]
+    assert prompts[0]["text"].endswith("first")
+    assert prompts[1]["text"].endswith("after resume")
+    assert prompts[2]["text"].endswith("after compact")
