@@ -248,6 +248,84 @@ async def test_slurm_job_is_saved_checked_and_cited_without_kernel(
 
 
 @pytest.mark.asyncio
+async def test_slurm_submit_accepts_comma_separated_partitions(session, monkeypatch):
+    commands = []
+
+    def scheduler(argv, workspace, env=None):
+        commands.append(argv)
+        return SimpleNamespace(
+            returncode=0, stdout=f"{100 + len(commands)}\n", stderr=""
+        )
+
+    monkeypatch.setattr("nocturnomath.slurm._command", scheduler)
+    submit_slurm = tools_by_name(session)["submit_slurm"].handler
+
+    first = await submit_slurm(
+        {
+            "code": "print(1)",
+            "expected": "1",
+            "time_minutes": 10,
+            "cpus": 1,
+            "memory_gb": 2,
+            "partition": "gpu_a100,gpu-h100,node.1",
+        }
+    )
+    assert not first.get("is_error")
+    assert (
+        commands[0][commands[0].index("--partition") + 1] == "gpu_a100,gpu-h100,node.1"
+    )
+    probe1 = json.loads(
+        (session.workspace.probes_path / "P001" / "probe.json").read_text()
+    )
+    assert probe1["resources"]["partition"] == "gpu_a100,gpu-h100,node.1"
+
+    second = await submit_slurm(
+        {
+            "code": "print(2)",
+            "expected": "2",
+            "time_minutes": 10,
+            "cpus": 1,
+            "memory_gb": 2,
+            "partition": "short, medium",
+        }
+    )
+    assert not second.get("is_error")
+    assert commands[1][commands[1].index("--partition") + 1] == "short,medium"
+    probe2 = json.loads(
+        (session.workspace.probes_path / "P002" / "probe.json").read_text()
+    )
+    assert probe2["resources"]["partition"] == "short,medium"
+
+    for bad_partition in (",gpu", "gpu,", "gpu,,cpu", ",", "   ", "gpu cpu", "gpu;id"):
+        rejected = await submit_slurm(
+            {
+                "code": "print(3)",
+                "expected": "3",
+                "time_minutes": 10,
+                "cpus": 1,
+                "memory_gb": 2,
+                "partition": bad_partition,
+            }
+        )
+        assert rejected["is_error"]
+        assert "partition" in rejected["content"][0]["text"]
+
+    bad_account = await submit_slurm(
+        {
+            "code": "print(4)",
+            "expected": "4",
+            "time_minutes": 10,
+            "cpus": 1,
+            "memory_gb": 2,
+            "account": "proj1,proj2",
+        }
+    )
+    assert bad_account["is_error"]
+    assert "account must be a Slurm name." in bad_account["content"][0]["text"]
+    assert len(commands) == 2
+
+
+@pytest.mark.asyncio
 async def test_slurm_waits_for_delayed_files_before_saving_outcome(
     session, monkeypatch
 ):

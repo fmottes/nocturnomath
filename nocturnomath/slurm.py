@@ -14,6 +14,7 @@ from .notes import write_text
 
 JOB_ID = re.compile(r"\d+")
 PROBE_ID = re.compile(r"(S\d{3,})/(P\d{3,})")
+SLURM_NAME = re.compile(r"[A-Za-z0-9_.-]+")
 FILE_SETTLE_SECONDS = 60
 ACTIVE_STATES = {
     "PENDING",
@@ -95,8 +96,19 @@ def submit(
         raise ValueError("time_minutes, cpus, and memory_gb must be positive integers.")
     if type(gpus) is not int or gpus < 0:
         raise ValueError("gpus must be a nonnegative integer.")
-    for label, value in (("partition", partition), ("account", account), ("qos", qos)):
-        if value and not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
+    if partition:
+        if not isinstance(partition, str):
+            raise ValueError(
+                "partition must be a Slurm name or comma-separated list of Slurm names."
+            )
+        partitions = [part.strip() for part in partition.split(",")]
+        if not all(SLURM_NAME.fullmatch(part) for part in partitions):
+            raise ValueError(
+                "partition must be a Slurm name or comma-separated list of Slurm names."
+            )
+        partition = ",".join(partitions)
+    for label, value in (("account", account), ("qos", qos)):
+        if value and (not isinstance(value, str) or not SLURM_NAME.fullmatch(value)):
             raise ValueError(f"{label} must be a Slurm name.")
     reserved = {
         "code.py",
