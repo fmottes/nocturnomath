@@ -1679,6 +1679,42 @@ async def test_steer_defers_oversized_updates_when_tool_output_capped(session):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["recent", "off"])
+async def test_google_resume_only_resends_changed_documents_in_partial_modes(
+    session, mode
+):
+    backend = attach_backend(
+        session,
+        FakeBackend(
+            provider="google",
+            events=[
+                SessionStarted("native", system_context_persisted=True),
+                TurnResult(),
+            ],
+        ),
+        "google",
+    )
+    session.auth.set("google", "cli", None)
+    session.model_providers = {"test": "google"}
+    session.set_record_context(mode)
+    documents = session.workspace.documents_path
+    (documents / "Stable.md").write_text("Original document.")
+    (documents / "Edited.md").write_text("Before editing.")
+
+    assert await session.query("First turn")
+    assert "Original document." in backend.calls[-1].prompt
+    assert "Before editing." in backend.calls[-1].prompt
+    (documents / "Edited.md").write_text("After editing.")
+    session.resume_session(session.workspace.session_id)
+    backend.custom_events = [SessionStarted("native"), TurnResult()]
+
+    assert await session.query("Resumed turn")
+    assert backend.calls[-1].resume_session_id == "native"
+    assert "Original document." not in backend.calls[-1].prompt
+    assert "After editing." in backend.calls[-1].prompt
+
+
+@pytest.mark.asyncio
 async def test_record_context_modes_apply_at_start_and_after_compaction(session):
     from nocturnomath.compaction import scientific_record_context
 

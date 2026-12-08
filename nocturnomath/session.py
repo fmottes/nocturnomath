@@ -846,8 +846,11 @@ class ExplorationSession:
             if sys_events is not None:
                 self._system_record_events = sys_events
                 self._acked_record_events = sys_events
-                self._system_doc_hashes = sys_doc_hashes
                 self._session_initialized = True
+                if self.workspace.notes.event_count() != sys_events:
+                    self.mark_record_dirty(reason="resumed")
+            self._system_doc_hashes = sys_doc_hashes
+            if sys_doc_hashes:
                 for doc in self.workspace.list_documents():
                     name = doc["name"]
                     expected_hash = sys_doc_hashes.get(name)
@@ -856,8 +859,6 @@ class ExplorationSession:
                     content = self.workspace.read_document(name)["content"]
                     if _sha256_text(content) == expected_hash:
                         self._sent_documents[name] = content
-                if self.workspace.notes.event_count() != sys_events:
-                    self.mark_record_dirty(reason="resumed")
         else:
             self._resume_prefix = self.workspace.recap(records)
             self._needs_recap = True
@@ -1362,16 +1363,16 @@ class ExplorationSession:
                             name: _sha256_text(text)
                             for name, text in sent_documents.items()
                         }
-                        if prompt_record_mode == "all":
-                            self._system_record_events = prompt_record_events
-                            self._acked_record_events = prompt_record_events
-                            return {
-                                "system_record_events": self._system_record_events,
-                                "system_doc_hashes": dict(self._system_doc_hashes),
-                            }
-                        self._system_record_events = None
-                        self._acked_record_events = None
-                        return {}
+                        self._system_record_events = (
+                            prompt_record_events
+                            if prompt_record_mode == "all"
+                            else None
+                        )
+                        self._acked_record_events = self._system_record_events
+                        return {
+                            "system_record_events": self._system_record_events,
+                            "system_doc_hashes": dict(self._system_doc_hashes),
+                        }
                     if session_id != self._sdk_session_id:
                         self._system_record_events = None
                         self._acked_record_events = None

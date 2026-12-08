@@ -624,18 +624,20 @@ class Workspace:
             if record.get("kind") != "meta" or record.get("sdk_session_id") != sdk_id:
                 continue
             ev = record.get("system_record_events")
-            if isinstance(ev, int) and not isinstance(ev, bool) and ev >= 0:
-                raw_hashes = record.get("system_doc_hashes")
-                doc_hashes = (
-                    {
-                        k: v
-                        for k, v in raw_hashes.items()
-                        if isinstance(k, str) and isinstance(v, str)
-                    }
-                    if isinstance(raw_hashes, dict)
-                    else {}
-                )
-                return ev, doc_hashes
+            events = (
+                ev
+                if isinstance(ev, int) and not isinstance(ev, bool) and ev >= 0
+                else None
+            )
+            raw_hashes = record.get("system_doc_hashes")
+            if isinstance(raw_hashes, dict):
+                return events, {
+                    k: v
+                    for k, v in raw_hashes.items()
+                    if isinstance(k, str) and isinstance(v, str)
+                }
+            if events is not None:
+                return events, {}
         return None, {}
 
     @classmethod
