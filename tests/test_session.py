@@ -438,6 +438,14 @@ async def test_switching_providers_mid_chat_keeps_kernel_and_recaps_history(sess
     assert anthropic.calls[-1].resume_session_id == "ant-1"
     assert "first question" not in anthropic.calls[-1].prompt
 
+    observation = "A later-invalidated measurement was 10 cm."
+    entry_id = session.workspace.notes.add_evidence(
+        observation, ["S001/P001/output.txt"]
+    )
+    session.log_transcript("evidence", entry_id=entry_id, text=observation)
+    session.workspace.notes.strike_evidence(entry_id)
+    session.set_record_context("off")
+
     # Switching to OpenAI mid-session keeps the live kernel, resets native session,
     # prepends a recap of earlier turns without duplicating the new message, and
     # re-sends active documents to the new provider.
@@ -454,6 +462,8 @@ async def test_switching_providers_mid_chat_keeps_kernel_and_recaps_history(sess
     assert "Me: same provider follow up" in oai_call.prompt
     assert oai_call.prompt.count("cross provider question") == 1
     assert "### notes.md" in oai_call.prompt
+    assert "Recorded evidence E001 (current status: struck)." in oai_call.prompt
+    assert observation not in oai_call.prompt
 
     # Subsequent turn on OpenAI resumes the OpenAI thread natively.
     await session.query("openai follow up")

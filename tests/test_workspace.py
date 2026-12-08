@@ -96,8 +96,14 @@ def test_file_reader_rejects_sibling_with_workspace_name_prefix(tmp_path):
         workspace.read_file("../work-secret/secret.txt")
 
 
-def test_recap_preserves_interpretation_and_corrections():
-    recap = Workspace.recap(
+def test_recap_preserves_interpretation_and_corrections(tmp_path):
+    workspace = Workspace(tmp_path)
+    workspace.notes.add_evidence("The value is 3.", ["S001/P001/output.txt"])
+    thought = "The original estimate agrees with the model [E001]."
+    workspace.notes.add_thought(thought, [])
+    workspace.notes.strike_evidence("E001")
+    workspace.notes.add_thought("The initial estimate [E001] was invalid.", ["T001"])
+    recap = workspace.recap(
         [
             {"kind": "user", "text": "question"},
             {"kind": "agent", "text": "idea"},
@@ -105,15 +111,25 @@ def test_recap_preserves_interpretation_and_corrections():
             {"kind": "verdict", "text": "Does not distinguish the mechanisms."},
             {"kind": "evidence", "entry_id": "E001", "text": "The value is 3."},
             {"kind": "evidence_struck", "entry_id": "E001", "text": "Invalid."},
+            {"kind": "thought", "entry_id": "T001", "text": thought},
+            {
+                "kind": "thought",
+                "entry_id": "T002",
+                "text": "The initial estimate was invalid.",
+            },
         ]
     )
     assert "Me: question" in recap
     assert "expecting: positive" in recap
     assert "Does not distinguish" in recap
-    assert "evidence_struck E001" in recap
+    assert "Struck evidence E001 (current status: struck)." in recap
+    assert "Recorded thought T001 (current status: struck)." in recap
+    assert "Recorded thought T002 (current status: active)." in recap
+    assert "The value is 3." not in recap
+    assert thought not in recap
     assert "Full context could not be restored".lower() in recap.lower()
 
-    preserved = Workspace.recap(
+    preserved = workspace.recap(
         [{"kind": "user", "text": "question"}],
         kernel_preserved=True,
     )
@@ -402,7 +418,7 @@ def test_recap_formats_slurm_predictions_verdicts_and_plot_names(tmp_path):
         text="Prediction confirmed.",
     )
 
-    recap = Workspace.recap(workspace.load_session("S001"))
+    recap = workspace.recap(workspace.load_session("S001"))
     assert (
         "Submitted Slurm probe S001/P001 (job 12345), expecting: convergence under 1e-6"
         in recap

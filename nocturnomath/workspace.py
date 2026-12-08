@@ -967,8 +967,8 @@ class Workspace:
             outputs.append({"name": "stderr", "output_type": "stream", "text": note})
         return outputs
 
-    @staticmethod
     def recap(
+        self,
         records: list[dict[str, Any]],
         max_chars: int = 8000,
         *,
@@ -981,6 +981,7 @@ class Workspace:
             and record.get("probe_id")
             and record.get("expected")
         }
+        evidence, thoughts = self.notes.records()
         lines = []
         for record in records:
             kind = record.get("kind")
@@ -1030,10 +1031,20 @@ class Workspace:
                 )
                 lines.append(prefix + record.get("text", ""))
             elif kind in ("evidence", "thought", "evidence_struck"):
-                lines.append(
-                    f"Recorded {kind} {record.get('entry_id', '')}: "
-                    + record.get("text", "")
+                entry_id = record.get("entry_id")
+                if not isinstance(entry_id, str) or not entry_id:
+                    continue
+                entry = (thoughts if kind == "thought" else evidence).get(entry_id)
+                if entry is None:
+                    status = "unavailable in the current record"
+                else:
+                    status = "struck" if entry.struck else "active"
+                action = (
+                    "Struck evidence"
+                    if kind == "evidence_struck"
+                    else f"Recorded {kind}"
                 )
+                lines.append(f"{action} {entry_id} (current status: {status}).")
         body = "\n\n".join(lines)
         if len(body) > max_chars:
             body = "[earlier turns omitted]\n\n" + body[-max_chars:]
