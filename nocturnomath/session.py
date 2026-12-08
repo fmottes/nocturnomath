@@ -31,7 +31,7 @@ from .backends import (
 )
 from .environment import ResearchEnvironment
 from .kernel import Kernel
-from .notes import DEFAULT_RECORD_CONTEXT, RECORD_CONTEXT_MODES, write_text
+from .notes import RECORD_CONTEXT_MODES, write_text
 from .prompt import DEFAULT_EXPLORATION_PROMPT, build_system_prompt
 from .tools import ToolSpec, build_tools
 from .workspace import Workspace
@@ -341,6 +341,7 @@ class ExplorationSession:
         self._record_dirty_seq = 0
         self._record_acked_seq = 0
         self._record_reload_reason = "concurrent"
+        self._system_record_mode: str | None = None
         self._system_record_events: int | None = None
         self._acked_record_events: int | None = None
         self._system_doc_hashes: dict[str, str] = {}
@@ -495,6 +496,16 @@ class ExplorationSession:
             )
         self.workspace.update_config(record_context=mode)
         return mode
+
+    def _record_context_needs_rebuild(self, mode: str) -> bool:
+        saved_mode = self._system_record_mode
+        return (
+            self._active_provider == "google"
+            and self._sdk_session_id is not None
+            and saved_mode is not None
+            and RECORD_CONTEXT_MODES.index(mode)
+            > RECORD_CONTEXT_MODES.index(saved_mode)
+        )
 
     def _baseline_selection(
         self,
@@ -840,9 +851,10 @@ class ExplorationSession:
         if can_restore_native and sdk_id is not None:
             self._active_provider = resolved_owner
             self._sdk_session_id = sdk_id
-            sys_events, sys_doc_hashes = self.workspace.session_system_baseline(
-                records, sdk_id
+            sys_mode, sys_events, sys_doc_hashes = (
+                self.workspace.session_system_baseline(records, sdk_id)
             )
+            self._system_record_mode = sys_mode
             if sys_events is not None:
                 self._system_record_events = sys_events
                 self._acked_record_events = sys_events
@@ -957,6 +969,7 @@ class ExplorationSession:
         self._active_provider = None
         self._owner_provider = provider
         self._sent_documents = {}
+        self._system_record_mode = None
         self._system_record_events = None
         self._acked_record_events = None
         self._system_doc_hashes = {}
@@ -1001,6 +1014,15 @@ class ExplorationSession:
         started_at = time.monotonic()
         try:
             await self.emit("status_change", status="compacting")
+            if self._record_context_needs_rebuild(self.record_context):
+                await self._invalidate_native_session(
+                    provider, self._sdk_session_id, self.workspace.current_records()
+                )
+                await self.emit(
+                    "system_message",
+                    text="The next turn will rebuild the Google CLI conversation using the updated scientific record settings.",
+                )
+                return
             try:
                 result = await backend.compact(
                     system_prompt=build_system_prompt(self.exploration_prompt),
@@ -1234,7 +1256,12 @@ class ExplorationSession:
                 and self._sdk_session_id is None
                 and self._session_initialized
             )
-            resetting_context = switching_provider or rebuilding_threadless
+            turn_record_mode = self.record_context
+            resetting_context = (
+                switching_provider
+                or rebuilding_threadless
+                or self._record_context_needs_rebuild(turn_record_mode)
+            )
             prior_records: list[dict[str, Any]] | None = None
             pre_turn_offset = 0
             if resetting_context or self._needs_recap:
@@ -1284,7 +1311,6 @@ class ExplorationSession:
             kernel_notice = ""
             prompt_record_seq = 0
             prompt_record_events = 0
-            prompt_record_mode = DEFAULT_RECORD_CONTEXT
             prompt_acked_events: int | None = None
             context_prefix = ""
             turn_prompt = user_text
@@ -1292,11 +1318,10 @@ class ExplorationSession:
 
             def prepare_prompt():
                 nonlocal sent_documents, initialize_session, kernel_notice
-                nonlocal prompt_record_seq, prompt_record_events, prompt_record_mode
+                nonlocal prompt_record_seq, prompt_record_events
                 nonlocal prompt_acked_events, context_prefix, turn_prompt, prompt
                 prompt_record_seq = self._record_dirty_seq
                 prompt_record_events = self.workspace.notes.event_count()
-                prompt_record_mode = self.record_context
                 prompt_acked_events = None
                 document_prefix, sent_documents = (
                     self.document_context(sent=base_sent_documents)
@@ -1307,10 +1332,12 @@ class ExplorationSession:
                 resume_prefix = turn_resume_prefix
                 initialize_session = False
                 if resume_prefix:
-                    context = self.opening_notes() + resume_prefix
+                    context = (
+                        self.workspace.opening_notes(turn_record_mode) + resume_prefix
+                    )
                     initialize_session = True
                 elif not self._session_initialized or resetting_context:
-                    context = self.opening_notes()
+                    context = self.workspace.opening_notes(turn_record_mode)
                     initialize_session = True
                 elif self._record_dirty:
                     context, prompt_acked_events = self._dirty_record_context()
@@ -1359,21 +1386,22 @@ class ExplorationSession:
                     session_id: str, system_persisted: bool
                 ) -> dict[str, Any]:
                     if system_persisted:
+                        self._system_record_mode = turn_record_mode
                         self._system_doc_hashes = {
                             name: _sha256_text(text)
                             for name, text in sent_documents.items()
                         }
                         self._system_record_events = (
-                            prompt_record_events
-                            if prompt_record_mode == "all"
-                            else None
+                            prompt_record_events if turn_record_mode == "all" else None
                         )
                         self._acked_record_events = self._system_record_events
                         return {
+                            "system_record_mode": self._system_record_mode,
                             "system_record_events": self._system_record_events,
                             "system_doc_hashes": dict(self._system_doc_hashes),
                         }
                     if session_id != self._sdk_session_id:
+                        self._system_record_mode = None
                         self._system_record_events = None
                         self._acked_record_events = None
                         self._system_doc_hashes = {}
@@ -1397,6 +1425,7 @@ class ExplorationSession:
                     if resetting_context:
                         self._sdk_session_id = None
                         self._sent_documents = dict(sent_documents)
+                        self._system_record_mode = None
                         self._system_record_events = None
                         self._acked_record_events = None
                         self._system_doc_hashes = {}

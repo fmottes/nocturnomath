@@ -1689,6 +1689,77 @@ async def test_steer_defers_oversized_updates_when_tool_output_capped(session):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start_mode", "next_mode", "before_turn"),
+    [
+        ("all", "off", "compact"),
+        ("all", "recent", "query"),
+        ("recent", "off", "resume"),
+    ],
+)
+async def test_google_rebuilds_persisted_context_when_record_loading_narrows(
+    session, start_mode, next_mode, before_turn
+):
+    backend = attach_backend(
+        session,
+        FakeBackend(
+            provider="google",
+            uses_compact_hook=False,
+            events=[
+                SessionStarted("original", system_context_persisted=True),
+                TurnResult(),
+            ],
+        ),
+        "google",
+    )
+    session.auth.set("google", "cli", None)
+    session.model_providers = {"test": "google"}
+    session.set_record_context(start_mode)
+    notes = session.workspace.notes
+    for idx in range(1, 23):
+        notes.add_evidence(
+            f"Observation number {idx}.", [f"S001/P{idx:03d}/output.txt"]
+        )
+
+    assert await session.query("First turn")
+    assert "Observation number 22." in backend.calls[-1].prompt
+    session_id = session.workspace.session_id
+    kernel_id = session.kernel_id
+    restarts = session.kernel.restarts
+    session.log_transcript("evidence", entry_id="E022", text="Observation number 22.")
+    notes.strike_evidence("E022")
+    session.set_record_context(next_mode)
+    if before_turn == "compact":
+        await session.compact()
+        assert not backend.compact_calls
+    elif before_turn == "resume":
+        session.resume_session(session_id)
+
+    backend.custom_events = [
+        SessionStarted("rebuilt", system_context_persisted=True),
+        TurnResult(),
+    ]
+    assert await session.query("Turn after narrowing")
+    call = backend.calls[-1]
+    assert call.resume_session_id is None
+    assert (
+        "live Jupyter kernel and its in-memory variables are still intact"
+        in call.prompt
+    )
+    assert "Recorded evidence E022 (current status: struck)." in call.prompt
+    assert "Observation number 22." not in call.prompt
+    assert "Observation number 1." not in call.prompt
+    assert ("Observation number 21." in call.prompt) == (next_mode == "recent")
+    assert session.workspace.session_id == session_id
+    assert session.kernel_id == kernel_id
+    assert session.kernel.restarts == restarts
+
+    backend.custom_events = [SessionStarted("rebuilt"), TurnResult()]
+    assert await session.query("Turn with the same setting")
+    assert backend.calls[-1].resume_session_id == "rebuilt"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["recent", "off"])
 async def test_google_resume_only_resends_changed_documents_in_partial_modes(
     session, mode

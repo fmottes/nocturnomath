@@ -618,8 +618,8 @@ class Workspace:
     @staticmethod
     def session_system_baseline(
         records: list[dict[str, Any]], sdk_id: str
-    ) -> tuple[int | None, dict[str, str]]:
-        """Return ``(system_record_events, system_doc_hashes)`` persisted for ``sdk_id``."""
+    ) -> tuple[str | None, int | None, dict[str, str]]:
+        """Return the record mode, event count, and document hashes saved for ``sdk_id``."""
         for record in reversed(records):
             if record.get("kind") != "meta" or record.get("sdk_session_id") != sdk_id:
                 continue
@@ -629,16 +629,25 @@ class Workspace:
                 if isinstance(ev, int) and not isinstance(ev, bool) and ev >= 0
                 else None
             )
+            raw_mode = record.get("system_record_mode")
+            mode = raw_mode if raw_mode in RECORD_CONTEXT_MODES else None
             raw_hashes = record.get("system_doc_hashes")
+            if mode is None and events is not None:
+                mode = "all"
             if isinstance(raw_hashes, dict):
-                return events, {
-                    k: v
-                    for k, v in raw_hashes.items()
-                    if isinstance(k, str) and isinstance(v, str)
-                }
-            if events is not None:
-                return events, {}
-        return None, {}
+                # Older partial baselines could have saved either recent entries or counts.
+                return (
+                    mode or "recent",
+                    events,
+                    {
+                        k: v
+                        for k, v in raw_hashes.items()
+                        if isinstance(k, str) and isinstance(v, str)
+                    },
+                )
+            if mode is not None:
+                return mode, events, {}
+        return None, None, {}
 
     @classmethod
     def sdk_session_info(
