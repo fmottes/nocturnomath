@@ -1070,6 +1070,24 @@ async def test_read_record_cursor_continues_from_evidence_into_thoughts(session)
 
 
 @pytest.mark.asyncio
+async def test_read_record_caps_large_exact_lookups_with_unknown_ids(session):
+    session.workspace.notes.add_evidence("Measured 4 μm.", ["S001/P001/output.txt"])
+    session._turn_tool_output_max_bytes = 8000
+    read_record = tools_by_name(session)["read_record"].handler
+    unknown_ids = [f"E{index:04d}" for index in range(10, 1410)]
+
+    for ids in (unknown_ids, ["E001", *unknown_ids]):
+        result = (await read_record({"ids": ids}))["content"][0]["text"]
+        assert len(result.encode("utf-8")) <= 8000
+        assert "Unknown entries: 1400 IDs." in result
+        assert ("E001: Measured 4 μm." in result) == ("E001" in ids)
+
+    session._turn_tool_output_max_bytes = 5
+    tiny = (await read_record({"ids": ["E001"]}))["content"][0]["text"]
+    assert len(tiny.encode("utf-8")) <= 5
+
+
+@pytest.mark.asyncio
 async def test_read_record_tool_fetches_searches_and_respects_output_cap(session):
     import re
 

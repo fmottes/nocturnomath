@@ -85,12 +85,16 @@ def _pool_summary(
     return f"{parts[0]} ({'; '.join(detail)})"
 
 
-def _clip_utf8(text: str, max_bytes: int, suffix: str = " [truncated]") -> str:
-    if len(text.encode("utf-8")) <= max_bytes:
+def _clip_utf8(text: str, max_bytes: int | None) -> str:
+    if max_bytes is None:
         return text
-    suffix_bytes = len(suffix.encode("utf-8"))
-    budget = max(16, max_bytes - suffix_bytes)
-    clipped = text.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    suffix = " [truncated]"
+    if max_bytes <= len(suffix):
+        return encoded[: max(0, max_bytes)].decode("utf-8", errors="ignore")
+    clipped = encoded[: max_bytes - len(suffix)].decode("utf-8", errors="ignore")
     return clipped.rstrip("\r\n") + suffix
 
 
@@ -726,6 +730,7 @@ class ResearchNotes:
                 f"Scientific record: {_pool_summary('evidence', evidence)}; "
                 f"{_pool_summary('thoughts', thoughts)}."
             )
+            min_body_bytes = 128
             footer_reserve = 220
 
             if ids is not None:
@@ -749,14 +754,32 @@ class ResearchNotes:
                         missing.append(entry_id)
                 header = summary
                 if missing:
-                    header += f"\nUnknown entries: {', '.join(missing)}."
+                    unknown = f"\nUnknown entries: {', '.join(missing)}."
+                    if max_bytes is not None:
+                        summary_bytes = len(summary.encode("utf-8"))
+                        entries_reserve = (
+                            min_body_bytes + footer_reserve + 2 if found else 0
+                        )
+                        if (
+                            summary_bytes
+                            + len(unknown.encode("utf-8"))
+                            + entries_reserve
+                            > max_bytes
+                        ):
+                            unknown = (
+                                f"\nUnknown entries: {len(missing)} IDs. "
+                                "Request fewer IDs to list them."
+                            )
+                    header += unknown
                 if not found:
-                    return header
+                    return _clip_utf8(header, max_bytes)
                 rendered_entries = [self.format_entry(rec) for rec in found]
                 if max_bytes is None:
                     return header + "\n\n" + "\n\n".join(rendered_entries)
                 header_bytes = len((header + "\n\n").encode("utf-8"))
-                body_budget = max(128, max_bytes - header_bytes - footer_reserve)
+                body_budget = max(
+                    min_body_bytes, max_bytes - header_bytes - footer_reserve
+                )
                 selected: list[str] = []
                 used = 0
                 for text in rendered_entries:
@@ -770,6 +793,7 @@ class ResearchNotes:
                     selected.append(text)
                     used += piece_bytes
                 body = "\n\n".join(selected)
+                footer = ""
                 if len(selected) < len(found):
                     remaining = [rec.id for rec in found[len(selected) :]]
                     shown_rem = ", ".join(remaining[:8])
@@ -779,8 +803,7 @@ class ResearchNotes:
                         f"\n\n[Showing {len(selected)} of {len(found)} requested entries. "
                         f"Remaining IDs: {shown_rem}.]"
                     )
-                    return header + "\n\n" + body + footer
-                return header + "\n\n" + body
+                return _clip_utf8(header + "\n\n" + body + footer, max_bytes)
 
             if kind not in ("all", "evidence", "thoughts"):
                 raise ValueError("kind must be 'all', 'evidence', or 'thoughts'.")
@@ -859,7 +882,7 @@ class ResearchNotes:
 
             total_matched = len(items)
             if total_matched == 0:
-                return f"{summary}\n\nNo matching entries."
+                return _clip_utf8(f"{summary}\n\nNo matching entries.", max_bytes)
 
             effective_limit = (
                 limit
@@ -870,7 +893,7 @@ class ResearchNotes:
 
             header_bytes = len((summary + "\n\n").encode("utf-8"))
             body_budget = (
-                max(128, max_bytes - header_bytes - footer_reserve)
+                max(min_body_bytes, max_bytes - header_bytes - footer_reserve)
                 if max_bytes is not None
                 else None
             )
@@ -912,6 +935,7 @@ class ResearchNotes:
                 shown_count += 1
 
             body = "".join(output_parts)
+            footer = ""
             if shown_count < total_matched:
                 next_rec = items[shown_count][1]
                 continuation = (
@@ -923,8 +947,7 @@ class ResearchNotes:
                     f"\n\n[Showing {shown_count} of {total_matched} matching entries. "
                     f"{continuation} to continue.]"
                 )
-                return summary + "\n\n" + body + footer
-            return summary + "\n\n" + body
+            return _clip_utf8(summary + "\n\n" + body + footer, max_bytes)
 
     def read(self, *, active_only: bool = False) -> str:
         with self._lock:
