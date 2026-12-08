@@ -713,6 +713,7 @@ class ResearchNotes:
         query: str | None = None,
         from_id: str | None = None,
         to_id: str | None = None,
+        cursor: str | None = None,
         tail: int | None = None,
         limit: int | None = None,
         include_struck: bool = False,
@@ -846,6 +847,15 @@ class ResearchNotes:
                 items.extend(("Evidence", rec) for rec in filter_pool(evidence))
             if kind in ("all", "thoughts"):
                 items.extend(("Thoughts", rec) for rec in filter_pool(thoughts))
+            if cursor is not None:
+                cursor = cursor.strip()
+                self.path_for(cursor)
+                start = (cursor[0], _entry_num(cursor))
+                items = [
+                    (section, rec)
+                    for section, rec in items
+                    if (rec.id[0], _entry_num(rec.id)) >= start
+                ]
 
             total_matched = len(items)
             if total_matched == 0:
@@ -904,10 +914,14 @@ class ResearchNotes:
             body = "".join(output_parts)
             if shown_count < total_matched:
                 next_rec = items[shown_count][1]
+                continuation = (
+                    f'Call read_record again with the same filters and cursor="{next_rec.id}"'
+                    if kind == "all"
+                    else f'Call read_record with from_id="{next_rec.id}" and the same filters'
+                )
                 footer = (
                     f"\n\n[Showing {shown_count} of {total_matched} matching entries. "
-                    f'Call read_record with from_id="{next_rec.id}" '
-                    "(or narrow with query/to_id/ids) to continue.]"
+                    f"{continuation} to continue.]"
                 )
                 return summary + "\n\n" + body + footer
             return summary + "\n\n" + body

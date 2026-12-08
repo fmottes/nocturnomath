@@ -1049,6 +1049,27 @@ async def test_read_document_line_ranges_and_tool_output_pagination(session):
 
 
 @pytest.mark.asyncio
+async def test_read_record_cursor_continues_from_evidence_into_thoughts(session):
+    notes = session.workspace.notes
+    notes.add_evidence("Temperature measured 4 K.", ["S001/P001/output.txt"])
+    notes.add_evidence("Temperature measured 5 K.", ["S001/P002/output.txt"])
+    notes.add_thought("Temperature rises over this range [E001] [E002].", [])
+    notes.add_thought("More samples needed [E002].", [])
+    read_record = tools_by_name(session)["read_record"].handler
+
+    filters = {"query": "temperature", "limit": 1}
+    first = (await read_record(filters))["content"][0]["text"]
+    assert 'cursor="E002"' in first
+    second = (await read_record({**filters, "cursor": "E002"}))["content"][0]["text"]
+    assert "E002: Temperature measured 5 K." in second
+    assert 'cursor="T001"' in second
+    last = (await read_record({**filters, "cursor": "T001"}))["content"][0]["text"]
+    assert "### T001\nTemperature rises" in last
+    assert "More samples needed" not in last
+    assert "to continue" not in last
+
+
+@pytest.mark.asyncio
 async def test_read_record_tool_fetches_searches_and_respects_output_cap(session):
     import re
 

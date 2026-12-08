@@ -686,7 +686,8 @@ def build_tools(session: "ExplorationSession"):
         "and thoughts.md). Pass ids (e.g. ['E012', 'T004']) for exact lookup (including "
         "struck entries), or filter with kind ('all'|'evidence'|'thoughts'), "
         "case-insensitive query, from_id/to_id range, tail (last N matches per kind), "
-        "limit, and include_struck.",
+        "limit, and include_struck. For mixed results, pass the returned cursor "
+        "with the same filters to get the next page.",
         {
             "type": "object",
             "properties": {
@@ -695,6 +696,7 @@ def build_tools(session: "ExplorationSession"):
                 "query": {"type": "string"},
                 "from_id": {"type": "string"},
                 "to_id": {"type": "string"},
+                "cursor": {"type": "string"},
                 "tail": {"type": "integer"},
                 "limit": {"type": "integer"},
                 "include_struck": {"type": "boolean"},
@@ -710,6 +712,7 @@ def build_tools(session: "ExplorationSession"):
                 query=args.get("query"),
                 from_id=args.get("from_id"),
                 to_id=args.get("to_id"),
+                cursor=args.get("cursor"),
                 tail=args.get("tail"),
                 limit=args.get("limit"),
                 include_struck=bool(args.get("include_struck", False)),
