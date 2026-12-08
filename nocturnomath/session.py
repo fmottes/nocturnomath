@@ -29,6 +29,7 @@ from .backends import (
     TurnStarted,
     default_backends,
 )
+from .backends.http import is_http_session_id
 from .environment import ResearchEnvironment
 from .kernel import Kernel
 from .notes import RECORD_CONTEXT_MODES, write_text
@@ -242,8 +243,8 @@ class ExplorationSession:
             self._pending_kernel_start = None
             self._write_kernel_start(kernel_id, reason)
 
-    def opening_notes(self) -> str:
-        return self.workspace.opening_notes()
+    def opening_notes(self, mode: str | None = None) -> str:
+        return self.workspace.opening_notes(mode)
 
     @property
     def _record_dirty(self) -> bool:
@@ -281,28 +282,28 @@ class ExplorationSession:
             "Treat this current copy as authoritative:\n\n"
         )
 
-    def _dirty_record_context(self) -> tuple[str, int]:
+    def _dirty_record_context(self, mode: str) -> tuple[str, int]:
         current_events = self.workspace.notes.event_count()
-        mode = self.record_context
         if (
             self._system_record_events is None
             or mode == "off"
             or (mode == "recent" and self._record_reload_reason == "compaction")
         ):
-            return self._record_reload_heading() + self.opening_notes(), current_events
+            notes_block = self.opening_notes(mode)
+            return self._record_reload_heading() + notes_block, current_events
         baseline = (
             self._system_record_events
             if self._record_reload_reason in ("compaction", "resumed")
             or self._acked_record_events is None
             else self._acked_record_events
         )
-        notes_block, is_full = self.workspace.opening_notes_since(baseline)
+        notes_block, is_full = self.workspace.opening_notes_since(baseline, mode=mode)
         if not notes_block:
             return "", current_events
         if is_full:
             return self._record_reload_heading() + notes_block, current_events
         if mode == "recent":
-            recent_block = self.opening_notes()
+            recent_block = self.opening_notes(mode)
             if len(notes_block) > len(recent_block):
                 return self._record_reload_heading() + recent_block, current_events
         if self._record_reload_reason == "compaction":
@@ -341,7 +342,7 @@ class ExplorationSession:
         self._record_dirty_seq = 0
         self._record_acked_seq = 0
         self._record_reload_reason = "concurrent"
-        self._system_record_mode: str | None = None
+        self._loaded_record_mode: str | None = None
         self._system_record_events: int | None = None
         self._acked_record_events: int | None = None
         self._system_doc_hashes: dict[str, str] = {}
@@ -498,13 +499,32 @@ class ExplorationSession:
         return mode
 
     def _record_context_needs_rebuild(self, mode: str) -> bool:
-        saved_mode = self._system_record_mode
+        loaded_mode = self._loaded_record_mode
         return (
             self._active_provider == "google"
             and self._sdk_session_id is not None
-            and saved_mode is not None
+            and loaded_mode is not None
             and RECORD_CONTEXT_MODES.index(mode)
-            > RECORD_CONTEXT_MODES.index(saved_mode)
+            > RECORD_CONTEXT_MODES.index(loaded_mode)
+        )
+
+    def _remember_loaded_record_mode(self, mode: str) -> None:
+        if (
+            self._active_provider != "google"
+            or self._sdk_session_id is None
+            or is_http_session_id(self._sdk_session_id)
+        ):
+            return
+        loaded_mode = self._loaded_record_mode
+        if loaded_mode is not None and RECORD_CONTEXT_MODES.index(
+            mode
+        ) >= RECORD_CONTEXT_MODES.index(loaded_mode):
+            return
+        self._loaded_record_mode = mode
+        self._track_session_id(
+            self._sdk_session_id,
+            force_meta=True,
+            extra_meta={"loaded_record_mode": mode},
         )
 
     def _baseline_selection(
@@ -685,8 +705,9 @@ class ExplorationSession:
 
         record_block = ""
         ack_events: int | None = None
+        record_mode = self.record_context
         if self._record_dirty:
-            record_block, ack_events = self._dirty_record_context()
+            record_block, ack_events = self._dirty_record_context(record_mode)
         document_prefix, sent_documents = self.document_context()
 
         prefix = ""
@@ -701,6 +722,7 @@ class ExplorationSession:
                 )
             else:
                 prefix += record_block
+                self._remember_loaded_record_mode(record_mode)
                 self._record_dirty = False
                 if ack_events is not None and self._acked_record_events is not None:
                     self._acked_record_events = max(
@@ -851,10 +873,10 @@ class ExplorationSession:
         if can_restore_native and sdk_id is not None:
             self._active_provider = resolved_owner
             self._sdk_session_id = sdk_id
-            sys_mode, sys_events, sys_doc_hashes = (
+            loaded_mode, sys_events, sys_doc_hashes = (
                 self.workspace.session_system_baseline(records, sdk_id)
             )
-            self._system_record_mode = sys_mode
+            self._loaded_record_mode = loaded_mode
             if sys_events is not None:
                 self._system_record_events = sys_events
                 self._acked_record_events = sys_events
@@ -969,7 +991,7 @@ class ExplorationSession:
         self._active_provider = None
         self._owner_provider = provider
         self._sent_documents = {}
-        self._system_record_mode = None
+        self._loaded_record_mode = None
         self._system_record_events = None
         self._acked_record_events = None
         self._system_doc_hashes = {}
@@ -1311,6 +1333,7 @@ class ExplorationSession:
             kernel_notice = ""
             prompt_record_seq = 0
             prompt_record_events = 0
+            record_prefix = ""
             prompt_acked_events: int | None = None
             context_prefix = ""
             turn_prompt = user_text
@@ -1319,7 +1342,8 @@ class ExplorationSession:
             def prepare_prompt():
                 nonlocal sent_documents, initialize_session, kernel_notice
                 nonlocal prompt_record_seq, prompt_record_events
-                nonlocal prompt_acked_events, context_prefix, turn_prompt, prompt
+                nonlocal record_prefix, prompt_acked_events
+                nonlocal context_prefix, turn_prompt, prompt
                 prompt_record_seq = self._record_dirty_seq
                 prompt_record_events = self.workspace.notes.event_count()
                 prompt_acked_events = None
@@ -1328,21 +1352,19 @@ class ExplorationSession:
                     if slurm_probe_id is None
                     else ("", {})
                 )
-                context = ""
-                resume_prefix = turn_resume_prefix
-                initialize_session = False
-                if resume_prefix:
-                    context = (
-                        self.workspace.opening_notes(turn_record_mode) + resume_prefix
-                    )
-                    initialize_session = True
-                elif not self._session_initialized or resetting_context:
-                    context = self.workspace.opening_notes(turn_record_mode)
-                    initialize_session = True
+                record_prefix = ""
+                initialize_session = (
+                    bool(turn_resume_prefix)
+                    or not self._session_initialized
+                    or resetting_context
+                )
+                if initialize_session:
+                    record_prefix = self.opening_notes(turn_record_mode)
                 elif self._record_dirty:
-                    context, prompt_acked_events = self._dirty_record_context()
+                    record_prefix, prompt_acked_events = self._dirty_record_context(
+                        turn_record_mode
+                    )
 
-                context += document_prefix
                 turn_prefix = ""
                 if self._pending_verdict is not None:
                     turn_prefix += (
@@ -1352,7 +1374,9 @@ class ExplorationSession:
                     )
                 kernel_notice = self._kernel_notice
                 turn_prefix += kernel_notice
-                context_prefix = context
+                context_prefix = (
+                    record_prefix + (turn_resume_prefix or "") + document_prefix
+                )
                 turn_prompt = turn_prefix + user_text if turn_prefix else user_text
                 prompt = context_prefix + turn_prompt if context_prefix else turn_prompt
 
@@ -1386,7 +1410,7 @@ class ExplorationSession:
                     session_id: str, system_persisted: bool
                 ) -> dict[str, Any]:
                     if system_persisted:
-                        self._system_record_mode = turn_record_mode
+                        self._loaded_record_mode = turn_record_mode
                         self._system_doc_hashes = {
                             name: _sha256_text(text)
                             for name, text in sent_documents.items()
@@ -1396,12 +1420,12 @@ class ExplorationSession:
                         )
                         self._acked_record_events = self._system_record_events
                         return {
-                            "system_record_mode": self._system_record_mode,
+                            "loaded_record_mode": self._loaded_record_mode,
                             "system_record_events": self._system_record_events,
                             "system_doc_hashes": dict(self._system_doc_hashes),
                         }
                     if session_id != self._sdk_session_id:
-                        self._system_record_mode = None
+                        self._loaded_record_mode = None
                         self._system_record_events = None
                         self._acked_record_events = None
                         self._system_doc_hashes = {}
@@ -1425,7 +1449,7 @@ class ExplorationSession:
                     if resetting_context:
                         self._sdk_session_id = None
                         self._sent_documents = dict(sent_documents)
-                        self._system_record_mode = None
+                        self._loaded_record_mode = None
                         self._system_record_events = None
                         self._acked_record_events = None
                         self._system_doc_hashes = {}
@@ -1496,6 +1520,8 @@ class ExplorationSession:
                         if turn_effort is not None:
                             meta_fields["effort"] = turn_effort
                         self.log_transcript("meta", **meta_fields)
+                    if record_prefix:
+                        self._remember_loaded_record_mode(turn_record_mode)
 
                 def wrap_tool(spec: ToolSpec) -> ToolSpec:
                     async def wrapped_handler(args: dict[str, Any]) -> dict[str, Any]:

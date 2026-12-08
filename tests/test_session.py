@@ -1760,6 +1760,73 @@ async def test_google_rebuilds_persisted_context_when_record_loading_narrows(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["after_compaction", "steer", "no_reload"])
+async def test_google_remembers_record_loading_after_the_opening_turn(
+    session, delivery
+):
+    class ReloadBackend(FakeBackend):
+        steer_record = False
+        steered_text = ""
+
+        async def run_turn(self, prompt, **kwargs):
+            async for event in super().run_turn(prompt, **kwargs):
+                yield event
+                if self.steer_record and isinstance(event, SessionStarted):
+                    session.mark_record_dirty()
+                    session.enqueue_prompt("Continue with the new record.")
+                    result = await session.consume_steer_message()
+                    self.steered_text = result["content"][0]["text"]
+
+    backend = attach_backend(
+        session,
+        ReloadBackend(
+            provider="google",
+            uses_compact_hook=False,
+            events=[
+                SessionStarted("original", system_context_persisted=True),
+                TurnResult(),
+            ],
+        ),
+        "google",
+    )
+    session.auth.set("google", "cli", None)
+    session.model_providers = {"test": "google"}
+    session.set_record_context("off")
+    observation = "The observation subject to revision."
+    session.workspace.notes.add_evidence(observation, ["S001/P001/output.txt"])
+    assert await session.query("Opening turn")
+    assert observation not in backend.calls[-1].prompt
+    kernel_id = session.kernel_id
+    session_id = session.workspace.session_id
+
+    session.set_record_context("all")
+    backend.custom_events = [SessionStarted("original"), TurnResult()]
+    if delivery == "after_compaction":
+        await session.compact()
+    backend.steer_record = delivery == "steer"
+    assert await session.query("Turn with the wider setting")
+    backend.steer_record = False
+    assert backend.calls[-1].resume_session_id == "original"
+    assert (observation in backend.calls[-1].prompt) == (delivery == "after_compaction")
+    assert (observation in backend.steered_text) == (delivery == "steer")
+
+    session.set_record_context("off")
+    session.workspace.notes.strike_evidence("E001")
+    session.resume_session(session_id)
+    if delivery != "no_reload":
+        backend.custom_events = [
+            SessionStarted("rebuilt", system_context_persisted=True),
+            TurnResult(),
+        ]
+    assert await session.query("Turn with the narrower setting")
+    assert backend.calls[-1].resume_session_id == (
+        "original" if delivery == "no_reload" else None
+    )
+    assert observation not in backend.calls[-1].prompt
+    assert session.kernel_id == kernel_id
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["recent", "off"])
 async def test_google_resume_only_resends_changed_documents_in_partial_modes(
     session, mode

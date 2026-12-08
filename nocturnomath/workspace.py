@@ -162,12 +162,14 @@ class Workspace:
             "history).\n\n" + body + "\n---\n\n"
         )
 
-    def opening_notes_since(self, event_offset: int) -> tuple[str, bool]:
+    def opening_notes_since(
+        self, event_offset: int, *, mode: str | None = None
+    ) -> tuple[str, bool]:
         body, is_full = self.notes.read_since(event_offset)
         if not body:
             return "", False
         if is_full:
-            return self.opening_notes(), True
+            return self.opening_notes(mode), True
         return (
             "Scientific record updates since this session's initial record "
             "(struck entries are invalid and supersede earlier copies; thoughts are "
@@ -619,10 +621,14 @@ class Workspace:
     def session_system_baseline(
         records: list[dict[str, Any]], sdk_id: str
     ) -> tuple[str | None, int | None, dict[str, str]]:
-        """Return the record mode, event count, and document hashes saved for ``sdk_id``."""
+        """Return the broadest loaded mode and the system baseline for ``sdk_id``."""
+        loaded_mode = None
         for record in reversed(records):
             if record.get("kind") != "meta" or record.get("sdk_session_id") != sdk_id:
                 continue
+            raw_loaded_mode = record.get("loaded_record_mode")
+            if loaded_mode is None and raw_loaded_mode in RECORD_CONTEXT_MODES:
+                loaded_mode = raw_loaded_mode
             ev = record.get("system_record_events")
             events = (
                 ev
@@ -637,7 +643,7 @@ class Workspace:
             if isinstance(raw_hashes, dict):
                 # Older partial baselines could have saved either recent entries or counts.
                 return (
-                    mode or "recent",
+                    loaded_mode or mode or "recent",
                     events,
                     {
                         k: v
@@ -646,8 +652,8 @@ class Workspace:
                     },
                 )
             if mode is not None:
-                return mode, events, {}
-        return None, None, {}
+                return loaded_mode or mode, events, {}
+        return loaded_mode, None, {}
 
     @classmethod
     def sdk_session_info(
