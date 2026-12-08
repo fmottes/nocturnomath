@@ -2,12 +2,32 @@ import json
 
 import pytest
 
+from nocturnomath.compaction import scientific_record_context
 from nocturnomath.notes import ResearchNotes, migrate_workspace_notes
 
 
 @pytest.fixture
 def notes(tmp_path):
     return ResearchNotes(tmp_path)
+
+
+@pytest.mark.parametrize("has_record", [True, False])
+def test_compaction_reads_notes_without_publishing_markdown(tmp_path, has_record):
+    notes = ResearchNotes(tmp_path / ".nocturnomath" / "kb")
+    notes.add_evidence("Initial measurement.", ["S001/P001/output.txt"])
+    before = notes.evidence_path.read_bytes()
+    if has_record:
+        notes.strike_evidence("E001")
+        notes.evidence_path.write_bytes(before)
+    else:
+        notes.record_path.unlink()
+
+    context = scientific_record_context(tmp_path)
+
+    assert ("Struck (invalid): E001" in context) == has_record
+    assert ("Initial measurement." in context) != has_record
+    assert notes.evidence_path.read_bytes() == before
+    assert notes.record_path.exists() == has_record
 
 
 def test_evidence_strike_preserves_original_and_numbering(notes):

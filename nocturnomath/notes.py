@@ -289,7 +289,8 @@ def _parse_legacy_markdown(
 class ResearchNotes:
     """Append-only JSONL scientific record with rendered Markdown views."""
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, initialize: bool = True):
+        """Open the record, optionally leaving all files untouched on open."""
         self._directory = Path(directory)
         self._lock = _lock_for(self._directory)
         self.record_path = self._directory / "record.jsonl"
@@ -306,6 +307,8 @@ class ResearchNotes:
             | None
         ) = None
         self.migrated = False
+        if not initialize:
+            return
         with self._lock:
             self._directory.mkdir(parents=True, exist_ok=True)
             if not self.record_path.exists():
@@ -337,25 +340,30 @@ class ResearchNotes:
     ) -> tuple[
         list[dict[str, Any]], dict[str, EvidenceRecord], dict[str, ThoughtRecord]
     ]:
-        stat = self.record_path.stat()
+        try:
+            stat = self.record_path.stat()
+        except FileNotFoundError:
+            stat = None
         cached = self._cache
         if (
-            cached is not None
+            stat is not None
+            and cached is not None
             and cached[0] == stat.st_mtime_ns
             and cached[1] == stat.st_size
         ):
             return cached[2], cached[3], cached[4]
 
-        events: list[dict[str, Any]] = []
+        if stat is None:
+            events = _parse_legacy_markdown(self.evidence_path, self.thoughts_path)
+        else:
+            with self.record_path.open("r", encoding="utf-8") as handle:
+                events = [json.loads(line) for line in handle if line.strip()]
         evidence: dict[str, EvidenceRecord] = {}
         thoughts: dict[str, ThoughtRecord] = {}
-        with self.record_path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                if stripped := line.strip():
-                    item = json.loads(stripped)
-                    events.append(item)
-                    _apply_event(item, evidence, thoughts)
-        self._cache = (stat.st_mtime_ns, stat.st_size, events, evidence, thoughts)
+        for event in events:
+            _apply_event(event, evidence, thoughts)
+        if stat is not None:
+            self._cache = (stat.st_mtime_ns, stat.st_size, events, evidence, thoughts)
         return events, evidence, thoughts
 
     def _load(self) -> tuple[dict[str, EvidenceRecord], dict[str, ThoughtRecord]]:

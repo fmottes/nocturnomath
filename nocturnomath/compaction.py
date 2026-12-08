@@ -21,7 +21,7 @@ def _workspace_record_context_mode(workspace_path: Path) -> str:
 
 def scientific_record_context(workspace_path: Path) -> str:
     mode = _workspace_record_context_mode(workspace_path)
-    notes = ResearchNotes(workspace_path / ".nocturnomath" / "kb")
+    notes = ResearchNotes(workspace_path / ".nocturnomath" / "kb", initialize=False)
     body = notes.format_context(mode=mode)
     if mode == "off":
         return (
