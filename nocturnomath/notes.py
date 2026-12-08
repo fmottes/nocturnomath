@@ -636,6 +636,31 @@ class ResearchNotes:
         return f"{header}\n{rec.text}"
 
     @classmethod
+    def _format_thought_page(
+        cls, rec: ThoughtRecord, max_bytes: int | None, *, offset: int = 0
+    ) -> str:
+        heading = cls.format_entry(rec).split("\n", 1)[0] + "\n"
+        remaining = rec.text[offset:]
+        page = heading + remaining
+        if max_bytes is None or len(page.encode("utf-8")) <= max_bytes:
+            return page
+
+        footer = (
+            f'\n\n[Call read_record with ids=["{rec.id}"] and offset={{}} '
+            "to continue this thought.]"
+        )
+        available = max_bytes - len(
+            (heading + footer.format(len(rec.text))).encode("utf-8")
+        )
+        if available > 0:
+            chunk = remaining.encode("utf-8")[:available].decode(
+                "utf-8", errors="ignore"
+            )
+            if chunk:
+                return heading + chunk + footer.format(offset + len(chunk))
+        return _clip_utf8(page, max_bytes)
+
+    @classmethod
     def _format_context_section(
         cls,
         title: str,
@@ -722,8 +747,11 @@ class ResearchNotes:
         limit: int | None = None,
         include_struck: bool = False,
         max_bytes: int | None = None,
+        offset: int | None = None,
     ) -> str:
         """Read or search scientific record entries with compact formatting and byte bounds."""
+        if offset is not None and (ids is None or offset < 0):
+            raise ValueError("offset requires one thought ID and must be >= 0.")
         with self._lock:
             evidence, thoughts = self._load()
             summary = (
@@ -744,6 +772,10 @@ class ResearchNotes:
                     self.path_for(cleaned)
                     if cleaned not in requested:
                         requested.append(cleaned)
+                if offset is not None and (
+                    len(requested) != 1 or not requested[0].startswith("T")
+                ):
+                    raise ValueError("offset requires exactly one thought ID in ids.")
                 found: list[EvidenceRecord | ThoughtRecord] = []
                 missing: list[str] = []
                 for entry_id in requested:
@@ -773,10 +805,25 @@ class ResearchNotes:
                     header += unknown
                 if not found:
                     return _clip_utf8(header, max_bytes)
+                header += "\n\n"
+                if len(found) == 1 and isinstance(found[0], ThoughtRecord):
+                    thought = found[0]
+                    if offset is not None and offset >= len(thought.text):
+                        raise ValueError(f"offset is past the end of {thought.id}.")
+                    budget = (
+                        None
+                        if max_bytes is None
+                        else max_bytes - len(header.encode("utf-8"))
+                    )
+                    page = self._format_thought_page(
+                        thought, budget, offset=offset or 0
+                    )
+                    return _clip_utf8(header + page, max_bytes)
                 rendered_entries = [self.format_entry(rec) for rec in found]
-                if max_bytes is None:
-                    return header + "\n\n" + "\n\n".join(rendered_entries)
-                header_bytes = len((header + "\n\n").encode("utf-8"))
+                complete = header + "\n\n".join(rendered_entries)
+                if max_bytes is None or len(complete.encode("utf-8")) <= max_bytes:
+                    return complete
+                header_bytes = len(header.encode("utf-8"))
                 body_budget = max(
                     min_body_bytes, max_bytes - header_bytes - footer_reserve
                 )
@@ -788,7 +835,12 @@ class ResearchNotes:
                     if selected and used + piece_bytes > body_budget:
                         break
                     if not selected and piece_bytes > body_budget:
-                        selected.append(_clip_utf8(text, body_budget))
+                        first = found[0]
+                        selected.append(
+                            self._format_thought_page(first, body_budget)
+                            if isinstance(first, ThoughtRecord)
+                            else _clip_utf8(text, body_budget)
+                        )
                         break
                     selected.append(text)
                     used += piece_bytes
@@ -803,7 +855,7 @@ class ResearchNotes:
                         f"\n\n[Showing {len(selected)} of {len(found)} requested entries. "
                         f"Remaining IDs: {shown_rem}.]"
                     )
-                return _clip_utf8(header + "\n\n" + body + footer, max_bytes)
+                return _clip_utf8(header + body + footer, max_bytes)
 
             if kind not in ("all", "evidence", "thoughts"):
                 raise ValueError("kind must be 'all', 'evidence', or 'thoughts'.")
@@ -891,17 +943,15 @@ class ResearchNotes:
             )
             candidates = items[:effective_limit]
 
-            header_bytes = len((summary + "\n\n").encode("utf-8"))
+            header = summary + "\n\n"
             body_budget = (
-                max(min_body_bytes, max_bytes - header_bytes - footer_reserve)
+                max_bytes - len(header.encode("utf-8"))
                 if max_bytes is not None
                 else None
             )
-
-            output_parts: list[str] = []
+            output_parts: list[tuple[str, str, int]] = []
             used_bytes = 0
             current_section: str | None = None
-            shown_count = 0
 
             for section, rec in candidates:
                 formatted = self.format_entry(rec)
@@ -911,30 +961,39 @@ class ResearchNotes:
                     )
                 else:
                     prefix = "\n" if section == "Evidence" else "\n\n"
-                chunk = prefix + formatted
-                chunk_bytes = len(chunk.encode("utf-8"))
+                chunk_bytes = len((prefix + formatted).encode("utf-8"))
                 if (
                     body_budget is not None
-                    and shown_count > 0
+                    and output_parts
                     and used_bytes + chunk_bytes > body_budget
                 ):
                     break
-                if (
-                    body_budget is not None
-                    and shown_count == 0
-                    and chunk_bytes > body_budget
-                ):
-                    avail = max(16, body_budget - len(prefix.encode("utf-8")))
-                    chunk = prefix + _clip_utf8(formatted, avail)
-                    output_parts.append(chunk)
-                    shown_count = 1
-                    break
-                output_parts.append(chunk)
+                output_parts.append((prefix, formatted, chunk_bytes))
                 used_bytes += chunk_bytes
                 current_section = section
-                shown_count += 1
 
-            body = "".join(output_parts)
+            if body_budget is not None:
+                if len(output_parts) < total_matched:
+                    body_budget = max(min_body_bytes, body_budget - footer_reserve)
+                while len(output_parts) > 1 and used_bytes > body_budget:
+                    used_bytes -= output_parts.pop()[2]
+                if used_bytes > body_budget:
+                    prefix, formatted, _ = output_parts[0]
+                    rec = candidates[0][1]
+                    avail = max(16, body_budget - len(prefix.encode("utf-8")))
+                    formatted = (
+                        self._format_thought_page(rec, avail)
+                        if isinstance(rec, ThoughtRecord)
+                        else _clip_utf8(formatted, avail)
+                    )
+                    output_parts[0] = (
+                        prefix,
+                        formatted,
+                        len((prefix + formatted).encode("utf-8")),
+                    )
+
+            body = "".join(prefix + text for prefix, text, _ in output_parts)
+            shown_count = len(output_parts)
             footer = ""
             if shown_count < total_matched:
                 next_rec = items[shown_count][1]
@@ -947,7 +1006,7 @@ class ResearchNotes:
                     f"\n\n[Showing {shown_count} of {total_matched} matching entries. "
                     f"{continuation} to continue.]"
                 )
-            return _clip_utf8(summary + "\n\n" + body + footer, max_bytes)
+            return _clip_utf8(header + body + footer, max_bytes)
 
     def read(self, *, active_only: bool = False) -> str:
         with self._lock:

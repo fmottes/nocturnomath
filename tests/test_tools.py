@@ -1088,6 +1088,59 @@ async def test_read_record_caps_large_exact_lookups_with_unknown_ids(session):
 
 
 @pytest.mark.asyncio
+async def test_read_record_returns_complete_responses_that_fit_the_byte_cap(session):
+    notes = session.workspace.notes
+    notes.add_evidence("Measured 4 μm.", ["S001/P001/output.txt"])
+    thought = "x" * 7750 + " The conclusion is still supported by [E001]."
+    notes.add_thought(thought, [])
+    notes.add_thought("One check remains [E001].", [])
+    read_record = tools_by_name(session)["read_record"].handler
+
+    for args in ({"ids": ["T001"]}, {"ids": ["T001", "T002"]}, {"kind": "thoughts"}):
+        session._turn_tool_output_max_bytes = None
+        full = (await read_record(args))["content"][0]["text"]
+        assert len(full.encode("utf-8")) < 8000
+        session._turn_tool_output_max_bytes = 8000
+        capped = (await read_record(args))["content"][0]["text"]
+        assert capped == full
+
+
+@pytest.mark.asyncio
+async def test_read_record_recovers_a_long_thought_in_utf8_pages(session):
+    import re
+
+    notes = session.workspace.notes
+    notes.add_evidence("Measured 4 μm.", ["S001/P001/output.txt"])
+    thought = "Long thought begins.\n" + "abc📈 μ e\u0301\n\n" * 1400 + "Check [E001]."
+    notes.add_thought(thought, [])
+    read_record = tools_by_name(session)["read_record"].handler
+    session._turn_tool_output_max_bytes = 8000
+
+    args = {"query": "Long thought begins", "kind": "thoughts"}
+    chunks = []
+    for _ in range(5):
+        response = await read_record(args)
+        assert not response.get("is_error")
+        page = response["content"][0]["text"]
+        assert len(page.encode("utf-8")) <= 8000
+        body = page.split("### T001\n", 1)[1]
+        chunk, _, footer = body.partition("\n\n[Call read_record")
+        chunks.append(chunk)
+        if not footer:
+            break
+        match = re.search(r"offset=(\d+)", footer)
+        assert match
+        offset = int(match[1])
+        assert offset == sum(len(part) for part in chunks)
+        args = {"ids": ["T001"], "offset": offset}
+
+    assert len(chunks) >= 3
+    assert "".join(chunks) == thought
+    assert (await read_record({"offset": 10}))["is_error"]
+    assert (await read_record({"ids": ["T001"], "offset": len(thought)}))["is_error"]
+
+
+@pytest.mark.asyncio
 async def test_read_record_tool_fetches_searches_and_respects_output_cap(session):
     import re
 

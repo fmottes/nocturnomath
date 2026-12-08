@@ -687,7 +687,8 @@ def build_tools(session: "ExplorationSession"):
         "struck entries), or filter with kind ('all'|'evidence'|'thoughts'), "
         "case-insensitive query, from_id/to_id range, tail (last N matches per kind), "
         "limit, and include_struck. For mixed results, pass the returned cursor "
-        "with the same filters to get the next page.",
+        "with the same filters to get the next page. For a long thought, pass its single "
+        "ID in ids and the returned offset (a zero-based character position) to continue.",
         {
             "type": "object",
             "properties": {
@@ -700,6 +701,7 @@ def build_tools(session: "ExplorationSession"):
                 "tail": {"type": "integer"},
                 "limit": {"type": "integer"},
                 "include_struck": {"type": "boolean"},
+                "offset": {"type": "integer", "minimum": 0},
             },
             "additionalProperties": False,
         },
@@ -717,6 +719,7 @@ def build_tools(session: "ExplorationSession"):
                 limit=args.get("limit"),
                 include_struck=bool(args.get("include_struck", False)),
                 max_bytes=session._turn_tool_output_max_bytes,
+                offset=args.get("offset"),
             )
         except ValueError as exc:
             return _failure(str(exc))
