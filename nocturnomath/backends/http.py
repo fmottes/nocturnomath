@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 
 from ..auth import ProviderId
-from ..notes import write_text
+from ..notes import _clip_utf8, write_text
 from ..tools import ToolSpec, validate_tool_arguments
 from .base import (
     EFFORT_LEVELS,
@@ -41,6 +41,9 @@ HTTP_SESSION_PREFIX = "http:"
 HTTP_DISCOVERY_TIMEOUT_S = 15.0
 HTTP_TIMEOUT = httpx.Timeout(connect=15.0, read=300.0, write=30.0, pool=15.0)
 MAX_TOOL_ROUNDS = 100
+COMPACTION_FALLBACK_WINDOW = 32_768
+COMPACTION_MAX_OUTPUT_TOKENS = 8192
+COMPACTION_FRAMING_TOKENS = 256
 COMPACTION_PROMPT = (
     "Summarize our conversation so far clearly and concisely for continuing this "
     "scientific investigation. Include:\n"
@@ -100,6 +103,18 @@ _GOOGLE_DEFAULT_ORDER = (
 )
 _ANTHROPIC_VERSION = "2023-06-01"
 _GEMINI_25_THINKING_BUDGETS = {"low": 1024, "medium": 8192, "high": 24576}
+_COMPACTION_CONTEXT_OVERFLOW = re.compile(
+    r"context_length_exceeded|model_context_window_exceeded|maximum context length"
+    r"|(?:context window|input token(?:s| count| limit)|maximum input length).{0,90}"
+    r"(?:exceed|too (?:large|long)|limit|maximum)"
+    r"|(?:exceed|too (?:large|long)).{0,90}(?:input limit|context window)"
+    r"|(?:prompt|input) (?:is )?too long",
+    re.IGNORECASE,
+)
+
+
+class _CompactionContextOverflow(RuntimeError):
+    """The provider rejected a compaction request because it exceeded its input budget."""
 
 
 def _is_pos_int(value: Any) -> bool:
@@ -551,12 +566,16 @@ async def _http_post_json(
         ) as client:
             response = await client.post(url, headers=headers, json=body)
             if response.status_code != 200:
-                raise RuntimeError(
-                    _sanitize_error_text(
-                        http_error_message(provider_title, response, response.content),
-                        api_key,
-                    )
+                message = _sanitize_error_text(
+                    http_error_message(provider_title, response, response.content),
+                    api_key,
                 )
+                if response.status_code == 413 or (
+                    response.status_code in (400, 422)
+                    and _COMPACTION_CONTEXT_OVERFLOW.search(response.text)
+                ):
+                    raise _CompactionContextOverflow(message)
+                raise RuntimeError(message)
             return response.json()
     except Exception as exc:
         if (sanitized := _sanitize_exception(exc, api_key)) is not None:
@@ -586,19 +605,30 @@ def _resume_state(
     return store.new_session_id(), [], None, None
 
 
+def _compaction_excerpt(transcript: bytes, offset: int, budget: int) -> str:
+    end = min(offset + budget, len(transcript))
+    if end < len(transcript):
+        # Prefer a nearby message boundary, without dropping a long message entirely.
+        boundary = transcript.rfind(b"\n\n", offset + budget * 3 // 4, end)
+        if boundary != -1:
+            end = boundary + 2
+    return transcript[offset:end].decode("utf-8", errors="ignore")
+
+
 async def _compact_http_thread(
     *,
     provider: ProviderId,
     provider_title: str,
     headers: Mapping[str, str],
     api_key: str,
+    system_prompt: str,
     workspace_path: Path,
     model: str | None,
     resume_session_id: str,
     resolve_context: Callable[[str, str | None, Any], int | None],
     repair_history: Callable[[list[Any]], None],
     render_history: Callable[[list[Any]], str],
-    build_request: Callable[[str, str], tuple[str, dict[str, Any]]],
+    build_request: Callable[[str, str, str, int], tuple[str, dict[str, Any]]],
     parse_response: Callable[[Any], tuple[str, int | None]],
     format_compacted: Callable[[str], list[Any]],
     save_context_window: bool = True,
@@ -615,29 +645,63 @@ async def _compact_http_thread(
         target_model, saved_model, saved.get("context_window")
     )
 
-    history = saved["messages"]
-    if isinstance(history, list):
-        history = list(history)
-        repair_history(history)
-    transcript = render_history(history)
-    compact_prompt = (
-        f"Earlier conversation transcript:\n\n{transcript}\n\n{COMPACTION_PROMPT}"
-        if transcript
-        else COMPACTION_PROMPT
-    )
-
-    url, body = build_request(target_model, compact_prompt)
-    payload = await _http_post_json(
-        provider_title,
-        url,
-        headers=headers,
-        body=body,
-        api_key=api_key,
-        http_client_factory=http_client_factory,
-    )
-    summary, token_count = parse_response(payload)
-    if not summary:
-        raise RuntimeError(f"{provider_title} did not return a compaction summary.")
+    history = list(saved["messages"])
+    repair_history(history)
+    transcript = render_history(history).encode("utf-8")
+    window = context_window or COMPACTION_FALLBACK_WINDOW
+    offset = 0
+    summary = ""
+    while True:
+        max_output = min(COMPACTION_MAX_OUTPUT_TOKENS, max(1, window // 8))
+        # Budget text at one byte per token and leave room for provider framing.
+        text_budget = window - max_output - COMPACTION_FRAMING_TOKENS
+        prefix = "Earlier conversation transcript:\n\n" if transcript else ""
+        suffix = f"\n\n{COMPACTION_PROMPT}" if transcript else COMPACTION_PROMPT
+        fixed_bytes = len((prefix + suffix).encode("utf-8"))
+        system = system_prompt
+        if len(system.encode("utf-8")) > text_budget - fixed_bytes - 1024:
+            system = _clip_utf8(system, text_budget // 3)
+        room = text_budget - fixed_bytes - len(system.encode("utf-8"))
+        if summary:
+            heading = "Summary of the preceding transcript:\n\n"
+            separator = "\n\nNext excerpt of the transcript:\n\n"
+            summary_budget = room - len((heading + separator).encode("utf-8")) - 256
+            earlier = _clip_utf8(summary, max(0, summary_budget))
+            prefix = heading + earlier + separator
+            room = text_budget - len((system + prefix + suffix).encode("utf-8"))
+        if room < 4:
+            raise RuntimeError(
+                f"{provider_title} has too little context available for compaction."
+            )
+        excerpt = _compaction_excerpt(transcript, offset, room)
+        compact_prompt = prefix + excerpt + suffix
+        url, body = build_request(target_model, system, compact_prompt, max_output)
+        try:
+            payload = await _http_post_json(
+                provider_title,
+                url,
+                headers=headers,
+                body=body,
+                api_key=api_key,
+                http_client_factory=http_client_factory,
+            )
+            next_summary, token_count = parse_response(payload)
+        except _CompactionContextOverflow:
+            attempted = (
+                len((system + compact_prompt).encode("utf-8"))
+                + max_output
+                + COMPACTION_FRAMING_TOKENS
+            )
+            window = min(window, attempted) // 2
+            if window < 1024:
+                raise
+            continue
+        if not next_summary:
+            raise RuntimeError(f"{provider_title} did not return a compaction summary.")
+        summary = next_summary
+        offset += len(excerpt.encode("utf-8"))
+        if offset >= len(transcript):
+            break
 
     store.save(
         resume_session_id,
@@ -1442,7 +1506,7 @@ async def compact_anthropic_http(
         )
 
     def build_request(
-        target_model: str, compact_prompt: str
+        target_model: str, system: str, compact_prompt: str, max_output: int
     ) -> tuple[str, dict[str, Any]]:
         info = info_for(target_model)
         max_tokens = (
@@ -1452,14 +1516,18 @@ async def compact_anthropic_http(
         )
         return f"{base}/v1/messages", {
             "model": target_model,
-            "max_tokens": max_tokens,
-            "system": system_prompt,
+            "max_tokens": min(max_tokens, max_output),
+            "system": system,
             "messages": [{"role": "user", "content": compact_prompt}],
         }
 
     def parse_response(payload: Any) -> tuple[str, int | None]:
         stop_reason = payload.get("stop_reason") if isinstance(payload, dict) else None
-        if stop_reason in ("max_tokens", "refusal", "model_context_window_exceeded"):
+        if stop_reason == "model_context_window_exceeded":
+            raise _CompactionContextOverflow(
+                f"Anthropic compaction stopped early ({stop_reason})."
+            )
+        if stop_reason in ("max_tokens", "refusal"):
             raise RuntimeError(f"Anthropic compaction stopped early ({stop_reason}).")
         content = payload.get("content") if isinstance(payload, dict) else None
         summary_parts = [
@@ -1482,6 +1550,7 @@ async def compact_anthropic_http(
         provider_title="Anthropic",
         headers=headers,
         api_key=api_key,
+        system_prompt=system_prompt,
         workspace_path=workspace_path,
         model=model,
         resume_session_id=resume_session_id,
@@ -2202,11 +2271,21 @@ async def compact_openai_http(
             if payload.get("error"):
                 err = payload["error"]
                 detail = err.get("message") if isinstance(err, dict) else str(err)
-                raise RuntimeError(str(detail or "OpenAI compaction failed."))
+                message = str(detail or "OpenAI compaction failed.")
+                if (
+                    isinstance(err, dict)
+                    and err.get("code") == "context_length_exceeded"
+                ):
+                    raise _CompactionContextOverflow(message)
+                raise RuntimeError(message)
             status = payload.get("status")
             if status in ("failed", "incomplete"):
                 details = payload.get("incomplete_details")
                 reason = details.get("reason") if isinstance(details, dict) else status
+                if reason == "context_length_exceeded":
+                    raise _CompactionContextOverflow(
+                        f"OpenAI compaction stopped early ({reason})."
+                    )
                 raise RuntimeError(f"OpenAI compaction stopped early ({reason}).")
         summary_parts: list[str] = []
         for item in (payload.get("output") or ()) if isinstance(payload, dict) else ():
@@ -2253,17 +2332,26 @@ async def compact_openai_http(
         provider_title="OpenAI",
         headers=headers,
         api_key=api_key,
+        system_prompt=system_prompt,
         workspace_path=workspace_path,
         model=model,
         resume_session_id=resume_session_id,
-        resolve_context=lambda *_args: None,
+        resolve_context=lambda target_model, saved_model, saved_window: (
+            _resolve_context_window(
+                None,
+                saved_model=saved_model,
+                target_model=target_model,
+                saved_window=saved_window,
+            )
+        ),
         repair_history=_repair_openai_items,
         render_history=_render_openai_history_for_compaction,
-        build_request=lambda target_model, compact_prompt: (
+        build_request=lambda target_model, system, compact_prompt, max_output: (
             f"{base}/responses",
             {
                 "model": target_model,
-                "instructions": system_prompt,
+                "instructions": system,
+                "max_output_tokens": max_output,
                 "input": [{"role": "user", "content": compact_prompt}],
                 "store": False,
                 "stream": False,
@@ -2970,12 +3058,13 @@ async def compact_google_http(
     base = _google_base_url()
 
     def build_request(
-        target_model: str, compact_prompt: str
+        target_model: str, system: str, compact_prompt: str, max_output: int
     ) -> tuple[str, dict[str, Any]]:
         model_slug = urllib.parse.quote(target_model.removeprefix("models/"), safe="")
         return f"{base}/models/{model_slug}:generateContent", {
-            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "systemInstruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": [{"text": compact_prompt}]}],
+            "generationConfig": {"maxOutputTokens": max_output},
         }
 
     def parse_response(payload: Any) -> tuple[str, int | None]:
@@ -3023,6 +3112,7 @@ async def compact_google_http(
         provider_title="Google",
         headers=headers,
         api_key=api_key,
+        system_prompt=system_prompt,
         workspace_path=workspace_path,
         model=model,
         resume_session_id=resume_session_id,

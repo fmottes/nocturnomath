@@ -1851,6 +1851,146 @@ async def test_google_round2_error_and_max_tool_rounds_keep_valid_thread(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "google"])
+async def test_http_compaction_retries_overflow_and_summarizes_the_entire_history(
+    tmp_path, provider
+):
+    from nocturnomath.backends.http import COMPACTION_PROMPT, HttpThreadStore
+
+    backend_type, model = {
+        "anthropic": (AnthropicBackend, "claude-sonnet-4-6"),
+        "openai": (OpenAIBackend, "gpt-5.4"),
+        "google": (GoogleBackend, "gemini-3-pro-preview"),
+    }[provider]
+    first = "Original question.\n" + "µm 📈 baseline \n" * 420
+    last = "Latest result for S001/P060: 3.4 µm."
+    original = [
+        {"role": "user", "content": first},
+        {"role": "assistant", "content": last},
+    ]
+    if provider == "google":
+        original = [
+            {"role": "user", "parts": [{"text": first}]},
+            {"role": "model", "parts": [{"text": last}]},
+        ]
+    store = HttpThreadStore(tmp_path, provider)
+    session_id = store.new_session_id()
+    store.save(
+        session_id,
+        model=model,
+        messages=original,
+        context_window=None if provider == "openai" else 5000,
+    )
+    sent_excerpts = []
+    overflows = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal overflows
+        body = json.loads(request.content)
+        if provider == "anthropic":
+            system, prompt, output = (
+                body["system"],
+                body["messages"][0]["content"],
+                body["max_tokens"],
+            )
+        elif provider == "openai":
+            system, prompt, output = (
+                body["instructions"],
+                body["input"][0]["content"],
+                body["max_output_tokens"],
+            )
+        else:
+            system = body["systemInstruction"]["parts"][0]["text"]
+            prompt = body["contents"][0]["parts"][0]["text"]
+            output = body["generationConfig"]["maxOutputTokens"]
+        if len((system + prompt).encode("utf-8")) + output + 256 > 3000:
+            overflows += 1
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "The input token count exceeds the maximum number of tokens allowed."
+                    }
+                },
+            )
+
+        header = "Earlier conversation transcript:\n\n"
+        if sent_excerpts:
+            assert f"Rolling summary {len(sent_excerpts)}" in prompt
+            header = "Next excerpt of the transcript:\n\n"
+        excerpt = prompt.split(header, 1)[1].rsplit("\n\n" + COMPACTION_PROMPT, 1)[0]
+        sent_excerpts.append(excerpt)
+        assert store.load(session_id)["messages"] == original
+        summary = f"Rolling summary {len(sent_excerpts)}"
+        if provider == "anthropic":
+            payload = {"content": [{"type": "text", "text": summary}]}
+        elif provider == "openai":
+            payload = {"output_text": summary}
+        else:
+            payload = {"candidates": [{"content": {"parts": [{"text": summary}]}}]}
+        return httpx.Response(200, json=payload)
+
+    backend = backend_type(http_client_factory=_client_factory(handler))
+    result = await backend.compact(
+        system_prompt="Keep the probe IDs exact.",
+        tools=[],
+        workspace_path=tmp_path,
+        model=model,
+        effort=None,
+        auth=ProviderAuth.interactive(provider, "api_key", "key"),
+        resume_session_id=session_id,
+    )
+
+    assert overflows > 0
+    assert len(sent_excerpts) > 1
+    assert "".join(sent_excerpts) == f"User: {first}\n\nAssistant: {last}"
+    assert result.session_id == session_id
+    saved = store.load(session_id)["messages"]
+    assert len(saved) == 2
+    assert f"Rolling summary {len(sent_excerpts)}" in json.dumps(saved)
+
+
+@pytest.mark.asyncio
+async def test_http_compaction_keeps_the_original_thread_if_a_later_excerpt_fails(
+    tmp_path,
+):
+    from nocturnomath.backends.http import HttpThreadStore
+
+    store = HttpThreadStore(tmp_path, "anthropic")
+    session_id = store.new_session_id()
+    original = [{"role": "user", "content": "Long original record. " * 500}]
+    store.save(
+        session_id, model="claude-sonnet-4-6", messages=original, context_window=4000
+    )
+    calls = 0
+
+    def handler(_request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                200, json={"content": [{"type": "text", "text": "Partial summary."}]}
+            )
+        return httpx.Response(
+            500, json={"error": {"message": "Compactor unavailable."}}
+        )
+
+    backend = AnthropicBackend(http_client_factory=_client_factory(handler))
+    with pytest.raises(RuntimeError, match="Compactor unavailable"):
+        await backend.compact(
+            system_prompt="System",
+            tools=[],
+            workspace_path=tmp_path,
+            model=None,
+            effort=None,
+            auth=ProviderAuth.interactive("anthropic", "api_key", "key"),
+            resume_session_id=session_id,
+        )
+    assert calls == 2
+    assert store.load(session_id)["messages"] == original
+
+
+@pytest.mark.asyncio
 async def test_http_compaction_truncation_guards_and_openai_reasoning_tokens(tmp_path):
     from nocturnomath.backends.http import HttpThreadStore
 
@@ -1969,8 +2109,9 @@ async def test_http_compaction_truncation_guards_and_openai_reasoning_tokens(tmp
         )
 
     o_backend = OpenAIBackend(http_client_factory=_client_factory(o_handler))
+    system_prompt = "Keep the experimental conditions.\n" * 400
     res = await o_backend.compact(
-        system_prompt="Sys",
+        system_prompt=system_prompt,
         tools=[],
         workspace_path=tmp_path,
         model=None,
@@ -1979,6 +2120,7 @@ async def test_http_compaction_truncation_guards_and_openai_reasoning_tokens(tmp
         resume_session_id=o_sid,
     )
     assert "tools" not in seen_o_body[0]
+    assert seen_o_body[0]["instructions"] == system_prompt
     assert "reasoning" not in json.dumps(seen_o_body[0]["input"])
     assert res.context_usage["used_tokens"] == 70  # (500 - 450) + 20
 
