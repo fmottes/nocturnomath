@@ -9,15 +9,18 @@ import logging
 import shlex
 import subprocess
 import sys
+import tempfile
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from contextlib import aclosing, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from ..auth import ProviderAuth, ProviderId, inherited_credential
+from ..compaction import COMPACTION_SNAPSHOT_ENV
 from ..mcp_bridge import McpToolBridge
+from ..notes import RECORD_CONTEXT_MODES
 from ..tools import ToolSpec
 from .base import (
     DEFAULT_TOOL_TIMEOUT_S,
@@ -56,6 +59,24 @@ _CLAUDE_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 DISCOVERY_TIMEOUT_S = 15.0
 COMPACT_TIMEOUT_S = 600.0
 CONTEXT_USAGE_TIMEOUT_S = 10.0
+
+
+@asynccontextmanager
+async def _claude_conversation(cmd: list[str], cwd: Path, env: dict[str, str]):
+    with tempfile.TemporaryDirectory(prefix="nocturnomath-compact-") as directory:
+        snapshot = Path(directory) / "record-snapshot.json"
+        env = {**env, COMPACTION_SNAPSHOT_ENV: str(snapshot)}
+        async with managed_subprocess(*cmd, cwd=cwd, env=env) as (proc, stderr):
+            yield proc, stderr, snapshot
+
+
+def _take_record_snapshot(path: Path) -> tuple[int, str] | None:
+    with suppress(OSError, ValueError, TypeError):
+        count, mode = json.loads(path.read_text(encoding="utf-8"))
+        path.unlink()
+        if is_int(count) and count >= 0 and mode in RECORD_CONTEXT_MODES:
+            return count, mode
+    return None
 
 
 def _has_claude_credentials(
@@ -562,9 +583,10 @@ class AnthropicBackend:
                 effort=effort,
                 resume_session_id=resume_session_id,
             )
-            async with managed_subprocess(*cmd, cwd=workspace_path, env=env) as (
+            async with _claude_conversation(cmd, workspace_path, env) as (
                 proc,
                 stderr,
+                snapshot_path,
             ):
                 try:
                     messages = read_jsonl(proc.stdout)
@@ -590,9 +612,18 @@ class AnthropicBackend:
                     saw_result = False
                     progressed = False
                     emitted_turn_started = False
+                    compact_boundary = False
 
                     async for msg in messages:
                         msg_type = msg.get("type")
+                        if compact_boundary:
+                            snapshot = _take_record_snapshot(snapshot_path)
+                            if snapshot is not None or msg_type == "result":
+                                compact_boundary = False
+                                yield CompactionNotice(
+                                    record_reloaded=snapshot is not None,
+                                    record_snapshot=snapshot,
+                                )
                         if msg_type == "result" and msg.get("is_error"):
                             detail = _error_result_text(msg)
                             if (
@@ -641,7 +672,7 @@ class AnthropicBackend:
                             and msg.get("subtype") == "compact_boundary"
                         ):
                             progressed = True
-                            yield CompactionNotice()
+                            compact_boundary = True
                         elif msg_type == "assistant":
                             inner = (
                                 msg.get("message")
@@ -762,9 +793,10 @@ class AnthropicBackend:
             effort=effort,
             resume_session_id=resume_session_id,
         )
-        async with managed_subprocess(*cmd, cwd=workspace_path, env=env) as (
+        async with _claude_conversation(cmd, workspace_path, env) as (
             proc,
             stderr,
+            snapshot_path,
         ):
             messages = read_jsonl(proc.stdout)
             compacted = False
@@ -852,6 +884,10 @@ class AnthropicBackend:
                 logger.warning(
                     "Could not refresh context usage after compaction: %s", exc
                 )
+            snapshot = _take_record_snapshot(snapshot_path)
             return CompactResult(
-                session_id=latest_session_id, context_usage=context_usage
+                session_id=latest_session_id,
+                context_usage=context_usage,
+                record_reloaded=snapshot is not None,
+                record_snapshot=snapshot,
             )

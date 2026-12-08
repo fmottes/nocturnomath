@@ -82,6 +82,9 @@ class TextBlockDone:
 class CompactionNotice:
     """Notice that the provider compacted conversation history during a turn."""
 
+    record_reloaded: bool | None = None
+    record_snapshot: tuple[int, str] | None = None
+
 
 @dataclass(frozen=True)
 class MessageUsage:
@@ -123,6 +126,7 @@ class CompactResult:
     session_id: str | None
     context_usage: dict[str, Any] | None
     record_reloaded: bool | None = None
+    record_snapshot: tuple[int, str] | None = None
 
 
 class AgentBackend(Protocol):

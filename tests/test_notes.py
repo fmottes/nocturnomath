@@ -250,9 +250,11 @@ def test_edge_cases_defensive_copies_crlf_orphan_strike_and_missing_newline(tmp_
 def test_notes_event_count_and_incremental_read_since(tmp_path):
     notes = ResearchNotes(tmp_path / "kb")
     assert notes.event_count() == 0
-    assert notes.read_since(0) == (notes.read(), True)
+    assert notes.read_since(0) == ("", False)
 
     notes.add_evidence("First observation.", ["[s1](s1)"])
+    assert "First observation." in notes.read_since(0)[0]
+    assert notes.read_since(0)[1] is False
     notes.add_evidence("Second observation.", ["[s2](s2)"])
     notes.add_thought("Initial model [E001].", [])
     baseline = notes.event_count()

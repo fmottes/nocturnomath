@@ -188,6 +188,78 @@ async def test_compaction_is_recorded_and_reloads_scientific_record_when_needed(
 
 
 @pytest.mark.asyncio
+async def test_concurrent_updates_use_delivered_record_baseline_without_system_context(
+    session,
+):
+    backend = attach_backend(session, FakeBackend(uses_compact_hook=False))
+    notes = session.workspace.notes
+    notes.add_evidence("Saved before the chat started.", ["source"])
+    assert await session.query("First turn")
+    assert "Saved before the chat started." in backend.calls[-1].prompt
+
+    notes.add_evidence("New measurement from another explorer.", ["source"])
+    session.mark_record_dirty()
+    assert await session.query("Second turn")
+    assert "New measurement from another explorer." in backend.calls[-1].prompt
+    assert "Saved before the chat started." not in backend.calls[-1].prompt
+
+    notes.strike_evidence("E001")
+    session.mark_record_dirty()
+    assert await session.query("Third turn")
+    prompt = backend.calls[-1].prompt
+    assert "## E001" in prompt and "<del>" in prompt
+    assert "New measurement from another explorer." not in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_claude_compaction_acknowledges_only_the_hook_snapshot(
+    session, automatic
+):
+    notes = session.workspace.notes
+
+    def shared_edit(text):
+        notes.add_evidence(text, ["source"])
+        session.mark_record_dirty()
+
+    class HookBackend(FakeBackend):
+        async def run_turn(self, prompt, **kwargs):
+            if prompt == "Compact during turn":
+                yield TurnStarted()
+                shared_edit("Included by the hook.")
+                snapshot = notes.event_count(), "all"
+                shared_edit("Written after the hook snapshot.")
+                yield CompactionNotice(record_reloaded=True, record_snapshot=snapshot)
+                yield TurnResult()
+            else:
+                async for event in super().run_turn(prompt, **kwargs):
+                    yield event
+
+    backend = attach_backend(session, HookBackend())
+    notes.add_evidence("Already known to the explorer.", ["source"])
+    assert await session.query("First turn")
+    if automatic:
+        assert await session.query("Compact during turn")
+        assert session._record_dirty
+    else:
+        shared_edit("Included by the hook.")
+        backend.compact_result = CompactResult(
+            session_id=backend.session_id,
+            context_usage=None,
+            record_reloaded=True,
+            record_snapshot=(notes.event_count(), "all"),
+        )
+        await session.compact()
+        assert not session._record_dirty
+
+    assert await session.query("After compaction")
+    prompt = backend.calls[-1].prompt
+    assert "Already known to the explorer." not in prompt
+    assert "Included by the hook." not in prompt
+    assert ("Written after the hook snapshot." in prompt) == automatic
+
+
+@pytest.mark.asyncio
 async def test_manual_compaction_keeps_transcript_and_kernel_and_refreshes_usage(
     session,
 ):

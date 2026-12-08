@@ -266,8 +266,7 @@ class ExplorationSession:
         self._record_dirty_seq += 1
         if reason == "compaction":
             self._record_reload_reason = "compaction"
-            if self._system_record_events is not None:
-                self._acked_record_events = self._system_record_events
+            self._acked_record_events = self._system_record_events
         elif not was_compaction:
             self._record_reload_reason = reason
 
@@ -285,7 +284,7 @@ class ExplorationSession:
     def _dirty_record_context(self, mode: str) -> tuple[str, int]:
         current_events = self.workspace.notes.event_count()
         if (
-            self._system_record_events is None
+            self._acked_record_events is None
             or mode == "off"
             or (mode == "recent" and self._record_reload_reason == "compaction")
         ):
@@ -294,7 +293,7 @@ class ExplorationSession:
         baseline = (
             self._system_record_events
             if self._record_reload_reason in ("compaction", "resumed")
-            or self._acked_record_events is None
+            and self._system_record_events is not None
             else self._acked_record_events
         )
         notes_block, is_full = self.workspace.opening_notes_since(baseline, mode=mode)
@@ -724,14 +723,9 @@ class ExplorationSession:
                 prefix += record_block
                 self._remember_loaded_record_mode(record_mode)
                 self._record_dirty = False
-                if ack_events is not None and self._acked_record_events is not None:
-                    self._acked_record_events = max(
-                        self._acked_record_events, ack_events
-                    )
+                self._acked_record_events = ack_events if record_mode == "all" else None
         elif self._record_dirty:
             self._record_dirty = False
-            if ack_events is not None and self._acked_record_events is not None:
-                self._acked_record_events = max(self._acked_record_events, ack_events)
 
         if sent_documents:
             candidate = header + prefix + document_prefix + steered_body
@@ -977,7 +971,16 @@ class ExplorationSession:
     def shutdown(self):
         self.kernel.shutdown()
 
-    async def _record_compaction(self, *, record_reloaded: bool = True):
+    async def _record_compaction(
+        self, *, record_reloaded: bool, record_snapshot: tuple[int, str]
+    ):
+        if record_reloaded:
+            event_count, mode = record_snapshot
+            self._acked_record_events = event_count if mode == "all" else None
+            self._record_dirty = self.workspace.notes.event_count() != event_count
+            self._record_reload_reason = "concurrent"
+        else:
+            self.mark_record_dirty(reason="compaction")
         self.log_transcript("compaction", record_reloaded=record_reloaded)
         await self.emit("context_compacted", record_reloaded=record_reloaded)
 
@@ -1045,6 +1048,10 @@ class ExplorationSession:
                     text="The next turn will rebuild the Google CLI conversation using the updated scientific record settings.",
                 )
                 return
+            record_before_compact = (
+                self.workspace.notes.event_count(),
+                self.record_context,
+            )
             try:
                 result = await backend.compact(
                     system_prompt=build_system_prompt(self.exploration_prompt),
@@ -1068,9 +1075,10 @@ class ExplorationSession:
                 if result.record_reloaded is None
                 else result.record_reloaded
             )
-            await self._record_compaction(record_reloaded=record_reloaded)
-            if not record_reloaded:
-                self.mark_record_dirty(reason="compaction")
+            await self._record_compaction(
+                record_reloaded=record_reloaded,
+                record_snapshot=result.record_snapshot or record_before_compact,
+            )
             logger.info(
                 "%s compaction completed in %.1fs",
                 provider,
@@ -1204,13 +1212,17 @@ class ExplorationSession:
         event: Any,
         backend: AgentBackend,
         accumulated_text: list[str],
+        opening_record: tuple[int, str],
     ) -> None:
         if isinstance(event, TextDelta):
             await self.emit("assistant_delta", text=event.text)
         elif isinstance(event, CompactionNotice):
-            await self._record_compaction(record_reloaded=backend.uses_compact_hook)
-            if not backend.uses_compact_hook:
-                self.mark_record_dirty(reason="compaction")
+            await self._record_compaction(
+                record_reloaded=backend.uses_compact_hook
+                if event.record_reloaded is None
+                else event.record_reloaded,
+                record_snapshot=event.record_snapshot or opening_record,
+            )
         elif isinstance(event, MessageUsage):
             self.log_transcript(
                 "message_usage",
@@ -1360,6 +1372,7 @@ class ExplorationSession:
                 )
                 if initialize_session:
                     record_prefix = self.opening_notes(turn_record_mode)
+                    prompt_acked_events = prompt_record_events
                 elif self._record_dirty:
                     record_prefix, prompt_acked_events = self._dirty_record_context(
                         turn_record_mode
@@ -1427,7 +1440,8 @@ class ExplorationSession:
                     if session_id != self._sdk_session_id:
                         self._loaded_record_mode = None
                         self._system_record_events = None
-                        self._acked_record_events = None
+                        if prompt_acked_events is None:
+                            self._acked_record_events = None
                         self._system_doc_hashes = {}
                     return {}
 
@@ -1458,13 +1472,10 @@ class ExplorationSession:
                         self.context_usage = None
                     else:
                         self._sent_documents.update(sent_documents)
-                        if (
-                            prompt_acked_events is not None
-                            and self._acked_record_events is not None
-                        ):
-                            self._acked_record_events = max(
-                                self._acked_record_events, prompt_acked_events
-                            )
+                    if prompt_acked_events is not None:
+                        self._acked_record_events = (
+                            prompt_acked_events if turn_record_mode == "all" else None
+                        )
                     self._active_provider = provider
                     self._owner_provider = provider
                     self._active_model = turn_catalogue_model
@@ -1584,7 +1595,10 @@ class ExplorationSession:
                                 if isinstance(event, TurnStarted):
                                     continue
                                 await self._handle_turn_event(
-                                    event, backend, accumulated_text
+                                    event,
+                                    backend,
+                                    accumulated_text,
+                                    (prompt_record_events, turn_record_mode),
                                 )
                         commit_progress()
                         await emit_context_reset_if_needed()

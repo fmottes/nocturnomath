@@ -3,9 +3,17 @@
 import json
 import os
 import sys
+from contextlib import suppress
 from pathlib import Path
 
-from .notes import DEFAULT_RECORD_CONTEXT, RECORD_CONTEXT_MODES, ResearchNotes
+from .notes import (
+    DEFAULT_RECORD_CONTEXT,
+    RECORD_CONTEXT_MODES,
+    ResearchNotes,
+    write_text,
+)
+
+COMPACTION_SNAPSHOT_ENV = "NOCTURNOMATH_COMPACTION_SNAPSHOT"
 
 
 def _workspace_record_context_mode(workspace_path: Path) -> str:
@@ -20,28 +28,33 @@ def _workspace_record_context_mode(workspace_path: Path) -> str:
 
 
 def scientific_record_context(workspace_path: Path) -> str:
+    return _scientific_record_snapshot(workspace_path)[0]
+
+
+def _scientific_record_snapshot(workspace_path: Path) -> tuple[str, int, str]:
     mode = _workspace_record_context_mode(workspace_path)
     notes = ResearchNotes(workspace_path / ".nocturnomath" / "kb", initialize=False)
-    body = notes.format_context(mode=mode)
+    body, event_count = notes.context_snapshot(mode=mode)
     if mode == "off":
-        return (
+        heading = (
             "Conversation history was compacted. Automatic scientific record "
             "injection is disabled for this workspace; call read_record when you "
-            "need evidence or thoughts.\n\n" + body
+            "need evidence or thoughts.\n\n"
         )
-    if mode == "recent":
-        return (
+    elif mode == "recent":
+        heading = (
             "The recent scientific record below is current after conversation "
             "compaction. Struck IDs are invalid; thoughts are interpretations, "
             "not observations. Call read_record for earlier or struck entries.\n\n"
-            + body
         )
-    return (
-        "The scientific record below is the current authoritative copy after "
-        "conversation compaction. Active entries only; struck IDs are invalid; "
-        "thoughts are interpretations, not observations. Call read_record to "
-        "inspect struck history.\n\n" + body
-    )
+    else:
+        heading = (
+            "The scientific record below is the current authoritative copy after "
+            "conversation compaction. Active entries only; struck IDs are invalid; "
+            "thoughts are interpretations, not observations. Call read_record to "
+            "inspect struck history.\n\n"
+        )
+    return heading + body, event_count, mode
 
 
 def main() -> None:
@@ -49,7 +62,7 @@ def main() -> None:
     if hook.get("source") != "compact":
         return
     workspace_path = Path(os.environ["NOCTURNOMATH_WORKSPACE_PATH"])
-    context = scientific_record_context(workspace_path)
+    context, event_count, mode = _scientific_record_snapshot(workspace_path)
     print(
         json.dumps(
             {
@@ -58,8 +71,12 @@ def main() -> None:
                     "additionalContext": context,
                 }
             }
-        )
+        ),
+        flush=True,
     )
+    if snapshot_path := os.environ.get(COMPACTION_SNAPSHOT_ENV):
+        with suppress(OSError):
+            write_text(Path(snapshot_path), json.dumps([event_count, mode]))
 
 
 if __name__ == "__main__":

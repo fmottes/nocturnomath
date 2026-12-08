@@ -706,18 +706,31 @@ class ResearchNotes:
         recent_thoughts: int = RECENT_THOUGHTS_LIMIT,
     ) -> str:
         """Render the scientific record for model context under ``all``, ``recent``, or ``off``."""
+        return self.context_snapshot(
+            mode, recent_evidence=recent_evidence, recent_thoughts=recent_thoughts
+        )[0]
+
+    def context_snapshot(
+        self,
+        mode: str = DEFAULT_RECORD_CONTEXT,
+        *,
+        recent_evidence: int = RECENT_EVIDENCE_LIMIT,
+        recent_thoughts: int = RECENT_THOUGHTS_LIMIT,
+    ) -> tuple[str, int]:
+        """Return model context and the event count from the same record snapshot."""
         if mode not in RECORD_CONTEXT_MODES:
             raise ValueError(
                 "Choose 'all', 'recent', or 'off' for scientific record context."
             )
         with self._lock:
-            evidence, thoughts = self._load()
+            events, evidence, thoughts = self._load_state()
             if mode == "off":
-                return (
+                summary = (
                     "Scientific record (not auto-loaded; call read_record to inspect entries):\n"
                     f"- Evidence: {_pool_summary('evidence', evidence)}\n"
                     f"- Thoughts: {_pool_summary('thoughts', thoughts)}\n"
                 )
+                return summary, len(events)
             ev_section = self._format_context_section(
                 "Evidence",
                 evidence,
@@ -732,7 +745,7 @@ class ResearchNotes:
                 recent_limit=recent_thoughts,
                 separator="\n\n",
             )
-            return f"{ev_section}\n\n{th_section}\n"
+            return f"{ev_section}\n\n{th_section}\n", len(events)
 
     def query_record(
         self,
@@ -1025,7 +1038,7 @@ class ResearchNotes:
         """Render entries added or struck at/after ``event_offset``; ``is_full`` when falling back."""
         with self._lock:
             events, evidence, thoughts = self._load_state()
-            if event_offset <= 0 or event_offset > len(events):
+            if event_offset < 0 or event_offset > len(events):
                 return (
                     self._render_md("Evidence", evidence)
                     + "\n"

@@ -59,7 +59,7 @@ async def test_anthropic_backend_discovery_turn_and_compact(tmp_path):
     fake = _write_fake_cli(
         tmp_path / "claude",
         f"""
-import json, os, sys
+import json, os, subprocess, sys
 log_path = {str(log_path)!r}
 argv = sys.argv[1:]
 logs = json.loads(open(log_path).read()) if os.path.exists(log_path) else []
@@ -85,6 +85,7 @@ for line in sys.stdin:
         text = msg["message"]["content"]
         if text == "/compact":
             print(json.dumps({{"type": "system", "subtype": "compact_boundary", "session_id": "ant-1"}}), flush=True)
+            subprocess.run([sys.executable, "-m", "nocturnomath.compaction"], input=json.dumps({{"source": "compact"}}), text=True, stdout=subprocess.DEVNULL, check=True)
             print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "session_id": "ant-1"}}), flush=True)
         else:
             print(json.dumps({{"type": "stream_event", "session_id": "ant-1", "parent_tool_use_id": None, "event": {{"type": "content_block_delta", "delta": {{"type": "text_delta", "text": "hel"}}}}}}), flush=True)
@@ -142,6 +143,8 @@ for line in sys.stdin:
         resume_session_id="ant-1",
     )
     assert compact.session_id == "ant-1"
+    assert compact.record_reloaded is True
+    assert compact.record_snapshot == (0, "all")
     assert compact.context_usage == {
         "used_tokens": 4200,
         "window_tokens": 200000,
