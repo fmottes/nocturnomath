@@ -312,11 +312,12 @@ def test_format_context_modes_strip_boilerplate_and_bound_recent_and_off(tmp_pat
     assert "E020: Observation 20." in recent
     assert "E025: Observation 25." in recent
     assert "Observation 24." not in recent
-    assert "Struck in recent range (invalid): E024" in recent
+    assert "Struck (invalid): E002, E024" in recent
     assert "12 active, 1 struck; T001–T013; showing latest 3 active" in recent
     assert "Interpretation 10 citing" not in recent
     assert "### T011\nInterpretation 11" in recent
     assert "### T013\nInterpretation 13" in recent
+    assert "Struck (invalid): T001" in recent
 
     off = notes.format_context("off")
     assert "23 active evidence (2 struck; E001–E025)" in off

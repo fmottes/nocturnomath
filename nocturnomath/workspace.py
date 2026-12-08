@@ -152,7 +152,7 @@ class Workspace:
             return body + "\n---\n\n"
         if resolved == "recent":
             return (
-                "Scientific record (recent active entries; struck entries are omitted; "
+                "Scientific record (recent active entries; struck IDs are invalid; "
                 "thoughts are interpretations, not observations; call read_record for "
                 "earlier or struck entries).\n\n" + body + "\n---\n\n"
             )

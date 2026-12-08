@@ -666,21 +666,7 @@ class ResearchNotes:
         if shown:
             parts.append(separator.join(cls.format_entry(rec) for rec in shown))
         if struck:
-            if mode == "all":
-                parts.append("Struck (invalid): " + ", ".join(rec.id for rec in struck))
-            else:
-                if shown:
-                    min_num = _entry_num(shown[0].id)
-                    window_struck = [
-                        rec for rec in struck if _entry_num(rec.id) >= min_num
-                    ][-recent_limit:]
-                else:
-                    window_struck = struck[-recent_limit:]
-                if window_struck:
-                    parts.append(
-                        "Struck in recent range (invalid): "
-                        + ", ".join(rec.id for rec in window_struck)
-                    )
+            parts.append("Struck (invalid): " + ", ".join(rec.id for rec in struck))
         return "\n\n".join(parts)
 
     def format_context(

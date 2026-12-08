@@ -1748,18 +1748,31 @@ async def test_record_context_modes_apply_at_start_and_after_compaction(session)
     assert "### T004\nThought item 04" in opening
     assert "### T013\nThought item 13" in opening
 
+    session.workspace.notes.add_evidence("A new measurement.", ["S001/P026/output.txt"])
+    session.workspace.notes.strike_evidence("E006")
+    session.mark_record_dirty()
+    assert await session.query("after the shared record changed") is True
+    shared_update = backend.calls[-1].prompt
+    assert "A new measurement." in shared_update
+    assert "Struck (invalid): E001, E006" in shared_update
+    assert "Evidence item 06." not in shared_update
+
     session.mark_record_dirty(reason="compaction")
     assert await session.query("after non-hook compact") is True
     reloaded = backend.calls[-1].prompt
     assert "Conversation history was compacted." in reloaded
     assert "Evidence item 05." not in reloaded
     assert "E025: Evidence item 25." in reloaded
+    assert "Struck (invalid): E001, E006" in reloaded
+    assert "Struck (invalid): T001" in reloaded
     assert "Thought item 03 citing" not in reloaded
     assert "### T013\nThought item 13" in reloaded
 
     hook_recent = scientific_record_context(session.workspace_path)
     assert "Evidence item 05." not in hook_recent
     assert "E025: Evidence item 25." in hook_recent
+    assert "Struck (invalid): E001, E006" in hook_recent
+    assert "Struck (invalid): T001" in hook_recent
     assert "Thought item 03 citing" not in hook_recent
     assert "### T013\nThought item 13" in hook_recent
 
@@ -1769,7 +1782,7 @@ async def test_record_context_modes_apply_at_start_and_after_compaction(session)
     session.model = "gpt-5.6-sol"
     assert await session.query("fresh in off mode") is True
     off_opening = backend.calls[-1].prompt
-    assert "24 active evidence (1 struck; E001–E025)" in off_opening
+    assert "24 active evidence (2 struck; E001–E026)" in off_opening
     assert "12 active thoughts (1 struck; T001–T013)" in off_opening
     assert "Evidence item 25." not in off_opening
     assert "Thought item 13" not in off_opening
@@ -1778,10 +1791,10 @@ async def test_record_context_modes_apply_at_start_and_after_compaction(session)
     assert await session.query("after compact in off mode") is True
     off_reloaded = backend.calls[-1].prompt
     assert "Conversation history was compacted." in off_reloaded
-    assert "24 active evidence (1 struck; E001–E025)" in off_reloaded
+    assert "24 active evidence (2 struck; E001–E026)" in off_reloaded
     assert "Evidence item 25." not in off_reloaded
 
     hook_off = scientific_record_context(session.workspace_path)
-    assert "24 active evidence (1 struck; E001–E025)" in hook_off
+    assert "24 active evidence (2 struck; E001–E026)" in hook_off
     assert "Evidence item 25." not in hook_off
     assert "Thought item 13" not in hook_off

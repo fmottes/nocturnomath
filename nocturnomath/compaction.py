@@ -32,7 +32,7 @@ def scientific_record_context(workspace_path: Path) -> str:
     if mode == "recent":
         return (
             "The recent scientific record below is current after conversation "
-            "compaction. Struck entries are omitted; thoughts are interpretations, "
+            "compaction. Struck IDs are invalid; thoughts are interpretations, "
             "not observations. Call read_record for earlier or struck entries.\n\n"
             + body
         )
