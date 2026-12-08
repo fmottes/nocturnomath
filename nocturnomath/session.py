@@ -31,7 +31,7 @@ from .backends import (
 )
 from .environment import ResearchEnvironment
 from .kernel import Kernel
-from .notes import write_text
+from .notes import DEFAULT_RECORD_CONTEXT, RECORD_CONTEXT_MODES, write_text
 from .prompt import DEFAULT_EXPLORATION_PROMPT, build_system_prompt
 from .tools import ToolSpec, build_tools
 from .workspace import Workspace
@@ -283,7 +283,12 @@ class ExplorationSession:
 
     def _dirty_record_context(self) -> tuple[str, int]:
         current_events = self.workspace.notes.event_count()
-        if self._system_record_events is None:
+        mode = self.record_context
+        if (
+            self._system_record_events is None
+            or mode == "off"
+            or (mode == "recent" and self._record_reload_reason == "compaction")
+        ):
             return self._record_reload_heading() + self.opening_notes(), current_events
         baseline = (
             self._system_record_events
@@ -296,6 +301,10 @@ class ExplorationSession:
             return "", current_events
         if is_full:
             return self._record_reload_heading() + notes_block, current_events
+        if mode == "recent":
+            recent_block = self.opening_notes()
+            if len(notes_block) > len(recent_block):
+                return self._record_reload_heading() + recent_block, current_events
         if self._record_reload_reason == "compaction":
             heading = (
                 "Conversation history was compacted. "
@@ -473,6 +482,18 @@ class ExplorationSession:
         if mode not in PROMPT_MODES:
             raise ValueError("Choose 'steer' or 'queue' for prompt delivery.")
         self.workspace.update_config(prompt_mode=mode)
+        return mode
+
+    @property
+    def record_context(self) -> str:
+        return self.workspace.record_context_mode()
+
+    def set_record_context(self, mode: str) -> str:
+        if mode not in RECORD_CONTEXT_MODES:
+            raise ValueError(
+                "Choose 'all', 'recent', or 'off' for scientific record context."
+            )
+        self.workspace.update_config(record_context=mode)
         return mode
 
     def _baseline_selection(
@@ -663,8 +684,9 @@ class ExplorationSession:
             candidate = header + record_block + steered_body
             if limit is not None and len(candidate.encode("utf-8")) > limit:
                 deferred_notices.append(
-                    "Shared scientific record updates exceed inline tool output limits "
-                    "and will be delivered on the next turn.\n\n"
+                    "Shared scientific record updates exceed inline tool output limits; "
+                    "call `read_record` to inspect them now, or they will be delivered "
+                    "on the next turn.\n\n"
                 )
             else:
                 prefix += record_block
@@ -1261,6 +1283,7 @@ class ExplorationSession:
             kernel_notice = ""
             prompt_record_seq = 0
             prompt_record_events = 0
+            prompt_record_mode = DEFAULT_RECORD_CONTEXT
             prompt_acked_events: int | None = None
             context_prefix = ""
             turn_prompt = user_text
@@ -1268,10 +1291,11 @@ class ExplorationSession:
 
             def prepare_prompt():
                 nonlocal sent_documents, initialize_session, kernel_notice
-                nonlocal prompt_record_seq, prompt_record_events, prompt_acked_events
-                nonlocal context_prefix, turn_prompt, prompt
+                nonlocal prompt_record_seq, prompt_record_events, prompt_record_mode
+                nonlocal prompt_acked_events, context_prefix, turn_prompt, prompt
                 prompt_record_seq = self._record_dirty_seq
                 prompt_record_events = self.workspace.notes.event_count()
+                prompt_record_mode = self.record_context
                 prompt_acked_events = None
                 document_prefix, sent_documents = (
                     self.document_context(sent=base_sent_documents)
@@ -1334,16 +1358,20 @@ class ExplorationSession:
                     session_id: str, system_persisted: bool
                 ) -> dict[str, Any]:
                     if system_persisted:
-                        self._system_record_events = prompt_record_events
-                        self._acked_record_events = prompt_record_events
                         self._system_doc_hashes = {
                             name: _sha256_text(text)
                             for name, text in sent_documents.items()
                         }
-                        return {
-                            "system_record_events": self._system_record_events,
-                            "system_doc_hashes": dict(self._system_doc_hashes),
-                        }
+                        if prompt_record_mode == "all":
+                            self._system_record_events = prompt_record_events
+                            self._acked_record_events = prompt_record_events
+                            return {
+                                "system_record_events": self._system_record_events,
+                                "system_doc_hashes": dict(self._system_doc_hashes),
+                            }
+                        self._system_record_events = None
+                        self._acked_record_events = None
+                        return {}
                     if session_id != self._sdk_session_id:
                         self._system_record_events = None
                         self._acked_record_events = None

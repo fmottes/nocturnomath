@@ -14,6 +14,7 @@ from typing import Any
 from . import slurm
 from .auth import PROVIDER_TITLES, PROVIDERS, AuthStore, ProviderId
 from .backends import DEFAULT_EFFORT, AgentBackend, default_backends
+from .notes import DEFAULT_RECORD_CONTEXT, RECORD_CONTEXT_MODES
 from .prompt import DEFAULT_EXPLORATION_PROMPT
 from .session import DEFAULT_PROMPT_MODE, PROMPT_MODES, ExplorationSession
 from .updates import check_for_update
@@ -1319,6 +1320,7 @@ class Runtime:
                 **catalogue,
                 "session_defaults": None,
                 "prompt_mode": DEFAULT_PROMPT_MODE,
+                "record_context": DEFAULT_RECORD_CONTEXT,
                 "evidence_path": EVIDENCE_PATH,
                 "thoughts_path": THOUGHTS_PATH,
                 "plots": [],
@@ -1371,6 +1373,12 @@ class Runtime:
         )
         raw_mode = config.get("prompt_mode")
         prompt_mode = raw_mode if raw_mode in PROMPT_MODES else DEFAULT_PROMPT_MODE
+        raw_record_context = config.get("record_context")
+        record_context = (
+            raw_record_context
+            if raw_record_context in RECORD_CONTEXT_MODES
+            else DEFAULT_RECORD_CONTEXT
+        )
 
         return {
             "is_open": True,
@@ -1403,6 +1411,7 @@ class Runtime:
             "exploration_prompt": prompt_override or DEFAULT_EXPLORATION_PROMPT,
             "exploration_prompt_is_custom": prompt_override is not None,
             "prompt_mode": prompt_mode,
+            "record_context": record_context,
             "evidence_path": EVIDENCE_PATH,
             "thoughts_path": THOUGHTS_PATH,
             "kernel_alive": (
@@ -1548,6 +1557,11 @@ class Runtime:
                     pending_prompts=other.pending_prompts_snapshot(),
                 )
         return resolved
+
+    def set_record_context(self, mode: str) -> str:
+        """Persist workspace scientific record context injection mode."""
+        session = self.require_session()
+        return session.set_record_context(mode)
 
     def set_documents_default(
         self, enabled: bool, agent_id: str | None = None

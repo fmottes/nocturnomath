@@ -116,9 +116,12 @@ about runtime behavior or saved records, follow this contract.
 
 ## Scientific record
 
-The scientific record lives in .nocturnomath/kb/evidence.md and thoughts.md. Read both
-at the start of a session. Use the record tools to change these files; never edit their
-contents through Python or file-editing tools. IDs and links are managed for you.
+The scientific record lives in .nocturnomath/kb/evidence.md and thoughts.md. Depending on
+workspace settings, opening and post-compaction context includes all active entries,
+only recent active entries, or a count summary. Use `read_record` to look up entries by
+ID, search by text, browse earlier ranges, or inspect struck history. Use the record
+tools to change these files; never edit their contents through Python or file-editing
+tools. IDs and links are managed for you.
 
 - `evidence`: one strictly factual observation, at most 250 characters excluding sources.
   State relevant conditions and units. No interpretations, categories, or references to

@@ -253,3 +253,110 @@ def test_notes_event_count_and_incremental_read_since(tmp_path):
     full_text, fallback_full = notes.read_since(999)
     assert fallback_full is True
     assert "## E002" in full_text
+
+
+def test_format_context_modes_strip_boilerplate_and_bound_recent_and_off(tmp_path):
+    notes = ResearchNotes(tmp_path / "kb")
+    for idx in range(1, 26):
+        notes.add_evidence(
+            f"Observation {idx}.",
+            [
+                (
+                    f"[S001/P{idx:03d}/output.txt](../sessions/S001/probes/P{idx:03d}/output.txt) "
+                    f"([code](../sessions/S001/probes/P{idx:03d}/code.py), "
+                    f"[run](../sessions/S001/probes/P{idx:03d}/probe.json))"
+                )
+            ],
+        )
+    notes.strike_evidence("E002")
+    notes.strike_evidence("E024")
+    for idx in range(1, 14):
+        replaces = ["T001"] if idx == 2 else []
+        notes.add_thought(f"Interpretation {idx} citing [E{idx:03d}].", replaces)
+
+    full = notes.format_context("all")
+    assert "<a id=" not in full
+    assert "../sessions/" not in full
+    assert "<del>" not in full
+    assert "E001: Observation 1. [S001/P001/output.txt]" in full
+    assert "Observation 2." not in full
+    assert "Struck (invalid): E002, E024" in full
+    assert "Interpretation 1 citing" not in full
+    assert "### T002 (replaces T001)\nInterpretation 2 citing [E002]." in full
+    assert "Struck (invalid): T001" in full
+
+    recent = notes.format_context("recent", recent_evidence=5, recent_thoughts=3)
+    assert "23 active, 2 struck; E001–E025; showing latest 5 active" in recent
+    assert "Observation 1." not in recent
+    assert "E019: Observation 19." not in recent
+    assert "E020: Observation 20." in recent
+    assert "E025: Observation 25." in recent
+    assert "Observation 24." not in recent
+    assert "Struck in recent range (invalid): E024" in recent
+    assert "12 active, 1 struck; T001–T013; showing latest 3 active" in recent
+    assert "Interpretation 10 citing" not in recent
+    assert "### T011\nInterpretation 11" in recent
+    assert "### T013\nInterpretation 13" in recent
+
+    off = notes.format_context("off")
+    assert "23 active evidence (2 struck; E001–E025)" in off
+    assert "12 active thoughts (1 struck; T001–T013)" in off
+    assert "Observation 25." not in off
+    assert "Interpretation 13" not in off
+
+    with pytest.raises(ValueError, match="all"):
+        notes.format_context("bogus")
+
+
+def test_query_record_lookup_search_ranges_tail_and_byte_pagination(tmp_path):
+    notes = ResearchNotes(tmp_path / "kb")
+    notes.add_evidence("Alpha temperature 4 K.", ["[S001/P001/output.txt](x)"])
+    notes.add_evidence("Beta pressure 2 bar.", ["[S001/P002/output.txt](x)"])
+    notes.add_evidence("Gamma temperature 8 K.", ["[S001/P003/output.txt](x)"])
+    notes.strike_evidence("E001")
+    notes.add_thought("Early alpha conjecture [E001].", [])
+    notes.add_thought("Updated temperature model [E003].", ["T001"])
+
+    # Exact lookup returns struck entries clearly marked and reports missing IDs.
+    by_ids = notes.query_record(ids=["E001", "T001", "E999"])
+    assert "Unknown entries: E999." in by_ids
+    assert "E001 [STRUCK]: Alpha temperature 4 K. [S001/P001/output.txt]" in by_ids
+    assert (
+        "### T001 (STRUCK, replaced by T002)\nEarly alpha conjecture [E001]." in by_ids
+    )
+
+    # Case-insensitive query omits struck by default and includes when requested.
+    active_search = notes.query_record(query="TEMPERATURE")
+    assert "E001" not in active_search.split("\n\n", 1)[1]
+    assert "E003: Gamma temperature 8 K." in active_search
+    assert "### T002 (replaces T001)" in active_search
+
+    with_struck = notes.query_record(query="alpha", include_struck=True)
+    assert "E001 [STRUCK]: Alpha temperature 4 K." in with_struck
+    assert "### T001 (STRUCK, replaced by T002)" in with_struck
+
+    # ID bounds infer kind automatically and reject invalid combinations.
+    bounded = notes.query_record(from_id="E002", to_id="E003")
+    assert "E002: Beta pressure 2 bar." in bounded
+    assert "E003: Gamma temperature 8 K." in bounded
+    assert "# Thoughts" not in bounded
+
+    with pytest.raises(ValueError, match="both be E IDs or both be T IDs"):
+        notes.query_record(from_id="E001", to_id="T002")
+    with pytest.raises(ValueError, match="to_id must be >= from_id"):
+        notes.query_record(from_id="E003", to_id="E002")
+    with pytest.raises(ValueError, match="cannot be used with kind='thoughts'"):
+        notes.query_record(kind="thoughts", from_id="E001")
+
+    # tail and byte pagination.
+    tailed = notes.query_record(kind="evidence", tail=1)
+    assert "E002" not in tailed.split("\n\n", 1)[1]
+    assert "E003: Gamma temperature 8 K." in tailed
+
+    for idx in range(4, 16):
+        notes.add_evidence(
+            f"Measurement {idx:02d} with extra padding details.", ["src"]
+        )
+    paged = notes.query_record(kind="evidence", max_bytes=450)
+    assert len(paged.encode("utf-8")) <= 450
+    assert 'Call read_record with from_id="' in paged

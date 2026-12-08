@@ -323,6 +323,19 @@
             <p class="environment-note">When you send a prompt while the agent is working, Steer delivers it before the next probe starts; Queue waits until the current turn finishes.</p>
             <p id="prompt-mode-status" class="environment-status" role="status" aria-live="polite"></p>
           </div>
+          <h4>Scientific record in context</h4>
+          <div class="settings-card">
+            <div class="form-group">
+              <label for="record-context-select">Automatic loading</label>
+              <select id="record-context-select" class="form-input">
+                <option value="all">All active entries</option>
+                <option value="recent">Recent active entries (last 20 evidence, 10 thoughts)</option>
+                <option value="off">On demand only (summary counts)</option>
+              </select>
+            </div>
+            <p class="environment-note">Controls how much of the scientific record is loaded at session start and after compaction. Struck entry bodies are omitted; the agent can always inspect older or struck entries with <code>read_record</code>. Saved for this workspace.</p>
+            <p id="record-context-status" class="environment-status" role="status" aria-live="polite"></p>
+          </div>
           <h4>Scientific system prompt</h4>
           <form id="exploration-prompt-form" class="settings-card exploration-prompt-form">
             <label for="exploration-prompt-input">Instructions</label>

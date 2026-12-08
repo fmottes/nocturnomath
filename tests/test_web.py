@@ -1604,3 +1604,33 @@ def test_api_auth_reports_provider_discovery_errors(backend_model_catalog):
         assert (
             fetched["auth"]["providers"]["google"]["error"] == "Invalid Gemini API key"
         )
+
+
+def test_record_context_setting_persists_and_broadcasts(session):
+    with (
+        TestClient(create_app(session)) as client,
+        client.websocket_connect("/ws") as websocket,
+    ):
+        init = websocket.receive_json()
+        assert init["workspace"]["record_context"] == "all"
+        assert client.get("/api/workspace").json()["record_context"] == "all"
+
+        invalid = client.put("/api/settings/record-context", json={"mode": "invalid"})
+        assert invalid.status_code == 400
+
+        updated = client.put("/api/settings/record-context", json={"mode": "recent"})
+        assert updated.status_code == 200
+        assert updated.json() == {"record_context": "recent"}
+        assert session.workspace.read_config()["record_context"] == "recent"
+        assert client.get("/api/workspace").json()["record_context"] == "recent"
+        evt = websocket.receive_json()
+        assert evt["type"] == "record_context_changed"
+        assert evt["record_context"] == "recent"
+
+        off = client.put("/api/settings/record-context", json={"mode": "off"})
+        assert off.status_code == 200
+        assert off.json() == {"record_context": "off"}
+        assert session.workspace.read_config()["record_context"] == "off"
+        evt2 = websocket.receive_json()
+        assert evt2["type"] == "record_context_changed"
+        assert evt2["record_context"] == "off"

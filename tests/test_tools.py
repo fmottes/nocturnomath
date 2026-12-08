@@ -1046,3 +1046,66 @@ async def test_read_document_line_ranges_and_tool_output_pagination(session):
         assert "[line truncated]" in long_text
     finally:
         session._turn_tool_output_max_bytes = None
+
+
+@pytest.mark.asyncio
+async def test_read_record_tool_fetches_searches_and_respects_output_cap(session):
+    import re
+
+    tools = tools_by_name(session)
+    read_record = tools["read_record"].handler
+
+    for idx in range(1, 15):
+        session.workspace.notes.add_evidence(
+            f"Probe {idx:02d} measured resonance at {idx * 10} MHz.",
+            [f"S001/P{idx:03d}/output.txt"],
+        )
+    session.workspace.notes.strike_evidence("E001")
+    session.workspace.notes.add_thought(
+        "Resonance scales linearly with index [E002] [E014].", []
+    )
+
+    # Exact lookup recovers struck entry and active thought.
+    exact = await read_record({"ids": ["E001", "T001"]})
+    assert not exact.get("is_error")
+    exact_text = exact["content"][0]["text"]
+    assert "E001 [STRUCK]: Probe 01 measured resonance" in exact_text
+    assert "### T001\nResonance scales linearly" in exact_text
+
+    # Search and validation error handling.
+    found = await read_record({"query": "140 MHz", "kind": "evidence"})
+    assert not found.get("is_error")
+    assert (
+        "E014: Probe 14 measured resonance at 140 MHz." in found["content"][0]["text"]
+    )
+    assert (await read_record({"ids": []}))["is_error"]
+    assert (await read_record({"from_id": "bad"}))["is_error"]
+
+    # Pagination honors active turn tool output byte cap.
+    session._turn_tool_output_max_bytes = 500
+    try:
+        collected: list[str] = []
+        next_from: str | None = None
+        pages = 0
+        while True:
+            args: dict[str, object] = {"kind": "evidence"}
+            if next_from is not None:
+                args["from_id"] = next_from
+            resp = await read_record(args)
+            assert not resp.get("is_error")
+            text = resp["content"][0]["text"]
+            assert len(text.encode("utf-8")) <= 500
+            collected.append(text)
+            pages += 1
+            match = re.search(r'from_id="(E\d+)"', text)
+            if not match:
+                break
+            next_from = match.group(1)
+        assert pages >= 2
+        joined = "\n".join(collected)
+        assert "Probe 01" not in joined
+        assert "E001:" not in joined
+        for idx in range(2, 15):
+            assert f"E{idx:03d}:" in joined
+    finally:
+        session._turn_tool_output_max_bytes = None

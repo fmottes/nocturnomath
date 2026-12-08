@@ -512,8 +512,8 @@ async def test_resume_reads_current_records_and_reuses_session_probe_folder(sess
     assert session.workspace.start_probe("print(4)", "4", "test").name == "P002"
     backend = attach_backend(session, FakeBackend())
     await session.query("continue")
-    assert "<del>" in backend.calls[-1].prompt
-    assert "Value = 3." in backend.calls[-1].prompt
+    assert "Struck (invalid): E001" in backend.calls[-1].prompt
+    assert "Value = 3." not in backend.calls[-1].prompt
 
 
 def test_resume_with_kernel_replays_recorded_probe_code_in_order(session):
@@ -1676,3 +1676,76 @@ async def test_steer_defers_oversized_updates_when_tool_output_capped(session):
     assert await session.query("Next turn") is True
     assert "### BigReport.md" in backend.calls[-1].prompt
     assert "B" * 800 in backend.calls[-1].prompt
+
+
+@pytest.mark.asyncio
+async def test_record_context_modes_apply_at_start_and_after_compaction(session):
+    from nocturnomath.compaction import scientific_record_context
+
+    for idx in range(1, 26):
+        session.workspace.notes.add_evidence(
+            f"Evidence item {idx:02d}.", [f"S001/P{idx:03d}/output.txt"]
+        )
+    session.workspace.notes.strike_evidence("E001")
+    for idx in range(1, 14):
+        replaces = ["T001"] if idx == 2 else []
+        session.workspace.notes.add_thought(
+            f"Thought item {idx:02d} citing [E{idx:03d}].", replaces
+        )
+
+    # Recent mode bounds both opening context and post-compaction reloads (hook and non-hook).
+    assert session.set_record_context("recent") == "recent"
+    assert session.workspace.read_config()["record_context"] == "recent"
+
+    backend = attach_backend(
+        session, FakeBackend(provider="openai", uses_compact_hook=False), "openai"
+    )
+    session.model = "gpt-5.6-sol"
+    assert await session.query("first question") is True
+    opening = backend.calls[-1].prompt
+    assert "Evidence item 01." not in opening
+    assert "Evidence item 05." not in opening
+    assert "E006: Evidence item 06." in opening
+    assert "E025: Evidence item 25." in opening
+    assert "Thought item 01 citing" not in opening
+    assert "Thought item 03 citing" not in opening
+    assert "### T004\nThought item 04" in opening
+    assert "### T013\nThought item 13" in opening
+
+    session.mark_record_dirty(reason="compaction")
+    assert await session.query("after non-hook compact") is True
+    reloaded = backend.calls[-1].prompt
+    assert "Conversation history was compacted." in reloaded
+    assert "Evidence item 05." not in reloaded
+    assert "E025: Evidence item 25." in reloaded
+    assert "Thought item 03 citing" not in reloaded
+    assert "### T013\nThought item 13" in reloaded
+
+    hook_recent = scientific_record_context(session.workspace_path)
+    assert "Evidence item 05." not in hook_recent
+    assert "E025: Evidence item 25." in hook_recent
+    assert "Thought item 03 citing" not in hook_recent
+    assert "### T013\nThought item 13" in hook_recent
+
+    # Off mode omits all entry bodies at session start and after compaction.
+    assert session.set_record_context("off") == "off"
+    session.reset_client_session()
+    session.model = "gpt-5.6-sol"
+    assert await session.query("fresh in off mode") is True
+    off_opening = backend.calls[-1].prompt
+    assert "24 active evidence (1 struck; E001–E025)" in off_opening
+    assert "12 active thoughts (1 struck; T001–T013)" in off_opening
+    assert "Evidence item 25." not in off_opening
+    assert "Thought item 13" not in off_opening
+
+    session.mark_record_dirty(reason="compaction")
+    assert await session.query("after compact in off mode") is True
+    off_reloaded = backend.calls[-1].prompt
+    assert "Conversation history was compacted." in off_reloaded
+    assert "24 active evidence (1 struck; E001–E025)" in off_reloaded
+    assert "Evidence item 25." not in off_reloaded
+
+    hook_off = scientific_record_context(session.workspace_path)
+    assert "24 active evidence (1 struck; E001–E025)" in hook_off
+    assert "Evidence item 25." not in hook_off
+    assert "Thought item 13" not in hook_off

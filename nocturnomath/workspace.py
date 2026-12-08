@@ -10,7 +10,12 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .auth import PROVIDERS
-from .notes import ResearchNotes, write_text
+from .notes import (
+    DEFAULT_RECORD_CONTEXT,
+    RECORD_CONTEXT_MODES,
+    ResearchNotes,
+    write_text,
+)
 
 logger = logging.getLogger("nocturnomath")
 
@@ -136,12 +141,25 @@ class Workspace:
         except Exception as exc:
             logger.warning(f"Failed to log transcript: {exc}")
 
-    def opening_notes(self) -> str:
+    def record_context_mode(self) -> str:
+        raw = self.read_config().get("record_context")
+        return raw if raw in RECORD_CONTEXT_MODES else DEFAULT_RECORD_CONTEXT
+
+    def opening_notes(self, mode: str | None = None) -> str:
+        resolved = mode if mode in RECORD_CONTEXT_MODES else self.record_context_mode()
+        body = self.notes.format_context(mode=resolved)
+        if resolved == "off":
+            return body + "\n---\n\n"
+        if resolved == "recent":
+            return (
+                "Scientific record (recent active entries; struck entries are omitted; "
+                "thoughts are interpretations, not observations; call read_record for "
+                "earlier or struck entries).\n\n" + body + "\n---\n\n"
+            )
         return (
-            "Scientific record (struck entries are invalid; thoughts are interpretations, "
-            "not observations). Relative links are based in .nocturnomath/kb/.\n\n"
-            + self.notes.read()
-            + "\n---\n\n"
+            "Scientific record (active entries; struck IDs are invalid; thoughts are "
+            "interpretations, not observations; call read_record to inspect struck "
+            "history).\n\n" + body + "\n---\n\n"
         )
 
     def opening_notes_since(self, event_offset: int) -> tuple[str, bool]:
@@ -149,13 +167,7 @@ class Workspace:
         if not body:
             return "", False
         if is_full:
-            return (
-                "Scientific record (struck entries are invalid; thoughts are interpretations, "
-                "not observations). Relative links are based in .nocturnomath/kb/.\n\n"
-                + body
-                + "\n---\n\n",
-                True,
-            )
+            return self.opening_notes(), True
         return (
             "Scientific record updates since this session's initial record "
             "(struck entries are invalid and supersede earlier copies; thoughts are "

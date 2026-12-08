@@ -97,6 +97,10 @@ class PromptModeRequest(BaseModel):
     mode: str
 
 
+class RecordContextRequest(BaseModel):
+    mode: str
+
+
 class AuthRequest(BaseModel):
     provider: Literal["anthropic", "openai", "google"]
     method: Literal["cli", "subscription", "api_key"]
@@ -624,6 +628,15 @@ def create_app(
             mode = await runtime.set_prompt_mode(request.mode)
         data = {"prompt_mode": mode}
         await runtime.broadcast("prompt_mode_changed", data)
+        return data
+
+    @app.put("/api/settings/record-context")
+    async def set_record_context(request: RecordContextRequest):
+        active_session()
+        with http_errors():
+            mode = runtime.set_record_context(request.mode)
+        data = {"record_context": mode}
+        await runtime.broadcast("record_context_changed", data)
         return data
 
     @app.post("/api/session/new")

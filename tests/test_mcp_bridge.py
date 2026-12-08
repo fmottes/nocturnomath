@@ -13,7 +13,7 @@ from nocturnomath.tools import ToolSpec, tool
 
 @pytest.mark.asyncio
 async def test_session_tools_expose_normalized_json_schemas(session):
-    assert len(session.tools) == 12
+    assert len(session.tools) == 13
     by_name = {spec.name: spec for spec in session.tools}
     for spec in by_name.values():
         assert isinstance(spec, ToolSpec)
@@ -36,6 +36,8 @@ async def test_session_tools_expose_normalized_json_schemas(session):
     }
     assert by_name["restart_kernel"].input_schema["properties"] == {}
     assert "probe_id" in by_name["check_slurm_job"].input_schema["properties"]
+    assert "ids" in by_name["read_record"].input_schema["properties"]
+    assert "query" in by_name["read_record"].input_schema["properties"]
 
 
 @pytest.mark.asyncio

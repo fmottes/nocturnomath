@@ -29,6 +29,7 @@ export function applyWorkspace(ws) {
     elements.sessionDefaultsStatus.textContent = "";
     elements.explorationPromptStatus.textContent = "";
     if (elements.promptModeStatus) elements.promptModeStatus.textContent = "";
+    if (elements.recordContextStatus) elements.recordContextStatus.textContent = "";
     showDocumentsView("list");
   }
   state.workspace = ws;
@@ -57,6 +58,7 @@ export function applyWorkspace(ws) {
   setSessionDefaults(ws.session_defaults);
   setExplorationPrompt(ws.exploration_prompt, ws.exploration_prompt_is_custom);
   setPromptMode(ws.prompt_mode);
+  setRecordContext(ws.record_context);
 
   updateKernelStatus(selected?.kernel_alive, selected?.kernel_busy);
   updateAgentStatus(selected?.is_busy ? (selected?.status && selected.status !== "idle" ? selected.status : "thinking") : "idle");
@@ -490,6 +492,11 @@ export function setPromptMode(mode) {
   state.promptMode = mode === "queue" ? "queue" : "steer";
   if (elements.promptModeSelect) elements.promptModeSelect.value = state.promptMode;
   refreshSendButton();
+}
+
+export function setRecordContext(mode) {
+  state.recordContext = ["all", "recent", "off"].includes(mode) ? mode : "all";
+  if (elements.recordContextSelect) elements.recordContextSelect.value = state.recordContext;
 }
 
 function docHistoryLabel(entry) {

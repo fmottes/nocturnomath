@@ -20,6 +20,13 @@ _RENDERED_LINK = re.compile(r"\[([ET]\d{3,})\]\((?:evidence|thoughts)\.md#\1\)")
 _DEL_BLOCK = re.compile(r"<del>\s*(.*?)\s*</del>(.*)", re.DOTALL)
 _REPLACED_BY = re.compile(r"Replaced by \[([T]\d{3,})\]")
 _THOUGHT_ID = re.compile(r"\bT\d{3,}\b")
+_SOURCE_LINK_LABEL = re.compile(r"^\[([^\]]+)\]\([^)]+\)")
+
+RECORD_CONTEXT_MODES = ("all", "recent", "off")
+DEFAULT_RECORD_CONTEXT = "all"
+RECENT_EVIDENCE_LIMIT = 20
+RECENT_THOUGHTS_LIMIT = 10
+READ_RECORD_DEFAULT_LIMIT = 40
 
 _LOCKS: dict[Path, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
@@ -46,6 +53,45 @@ def write_text(path: Path, text: str):
 
 def _entry_num(entry_id: str) -> int:
     return int(entry_id[1:])
+
+
+def _compact_source(source: str) -> str:
+    cleaned = source.strip()
+    match = _SOURCE_LINK_LABEL.match(cleaned)
+    return match.group(1) if match else cleaned
+
+
+def _id_range(ids: list[str]) -> str:
+    if not ids:
+        return ""
+    if len(ids) == 1:
+        return ids[0]
+    return f"{ids[0]}–{ids[-1]}"
+
+
+def _pool_summary(
+    label: str, pool: dict[str, EvidenceRecord] | dict[str, ThoughtRecord]
+) -> str:
+    active = sum(1 for rec in pool.values() if not rec.struck)
+    struck = len(pool) - active
+    all_ids = list(pool.keys())
+    if not all_ids:
+        return f"0 {label}"
+    parts = [f"{active} active {label}"]
+    detail = []
+    if struck:
+        detail.append(f"{struck} struck")
+    detail.append(_id_range(all_ids))
+    return f"{parts[0]} ({'; '.join(detail)})"
+
+
+def _clip_utf8(text: str, max_bytes: int, suffix: str = " [truncated]") -> str:
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    suffix_bytes = len(suffix.encode("utf-8"))
+    budget = max(16, max_bytes - suffix_bytes)
+    clipped = text.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+    return clipped.rstrip("\r\n") + suffix
 
 
 @dataclass
@@ -553,6 +599,324 @@ class ResearchNotes:
     def link(entry_id: str) -> str:
         filename = "evidence.md" if entry_id.startswith("E") else "thoughts.md"
         return f"[{entry_id}]({filename}#{entry_id})"
+
+    @classmethod
+    def format_entry(cls, rec: EvidenceRecord | ThoughtRecord) -> str:
+        """Render one record entry compactly without HTML anchors or Markdown link bloat."""
+        if isinstance(rec, EvidenceRecord):
+            sources = " · ".join(
+                _compact_source(src) for src in rec.sources if src.strip()
+            )
+            suffix = f" [{sources}]" if sources else ""
+            if rec.struck:
+                return f"{rec.id} [STRUCK]: {rec.text}{suffix}"
+            return f"{rec.id}: {rec.text}{suffix}"
+        meta: list[str] = []
+        if rec.struck:
+            meta.append(
+                f"STRUCK, replaced by {rec.replaced_by}"
+                if rec.replaced_by
+                else "STRUCK"
+            )
+        if rec.replaces:
+            meta.append("replaces " + ", ".join(rec.replaces))
+        header = f"### {rec.id}" + (f" ({'; '.join(meta)})" if meta else "")
+        return f"{header}\n{rec.text}"
+
+    @classmethod
+    def _format_context_section(
+        cls,
+        title: str,
+        pool: dict[str, EvidenceRecord] | dict[str, ThoughtRecord],
+        *,
+        mode: str,
+        recent_limit: int,
+        separator: str,
+    ) -> str:
+        if not pool:
+            return f"# {title}\n\n(none)"
+        all_ids = list(pool.keys())
+        active = [rec for rec in pool.values() if not rec.struck]
+        struck = [rec for rec in pool.values() if rec.struck]
+        shown = active if mode == "all" else active[-recent_limit:]
+        omitted_active = len(active) - len(shown)
+
+        stats = f"{len(active)} active"
+        if struck:
+            stats += f", {len(struck)} struck"
+        stats += f"; {_id_range(all_ids)}"
+        if omitted_active > 0:
+            missing_desc = "earlier or struck entries" if struck else "earlier entries"
+            stats += (
+                f"; showing latest {len(shown)} active — "
+                f"call read_record for {missing_desc}"
+            )
+        elif struck:
+            stats += " — call read_record to inspect struck entries"
+
+        parts = [f"# {title}\n({stats})"]
+        if shown:
+            parts.append(separator.join(cls.format_entry(rec) for rec in shown))
+        if struck:
+            if mode == "all":
+                parts.append("Struck (invalid): " + ", ".join(rec.id for rec in struck))
+            else:
+                if shown:
+                    min_num = _entry_num(shown[0].id)
+                    window_struck = [
+                        rec for rec in struck if _entry_num(rec.id) >= min_num
+                    ][-recent_limit:]
+                else:
+                    window_struck = struck[-recent_limit:]
+                if window_struck:
+                    parts.append(
+                        "Struck in recent range (invalid): "
+                        + ", ".join(rec.id for rec in window_struck)
+                    )
+        return "\n\n".join(parts)
+
+    def format_context(
+        self,
+        mode: str = DEFAULT_RECORD_CONTEXT,
+        *,
+        recent_evidence: int = RECENT_EVIDENCE_LIMIT,
+        recent_thoughts: int = RECENT_THOUGHTS_LIMIT,
+    ) -> str:
+        """Render the scientific record for model context under ``all``, ``recent``, or ``off``."""
+        if mode not in RECORD_CONTEXT_MODES:
+            raise ValueError(
+                "Choose 'all', 'recent', or 'off' for scientific record context."
+            )
+        with self._lock:
+            evidence, thoughts = self._load()
+            if mode == "off":
+                return (
+                    "Scientific record (not auto-loaded; call read_record to inspect entries):\n"
+                    f"- Evidence: {_pool_summary('evidence', evidence)}\n"
+                    f"- Thoughts: {_pool_summary('thoughts', thoughts)}\n"
+                )
+            ev_section = self._format_context_section(
+                "Evidence",
+                evidence,
+                mode=mode,
+                recent_limit=recent_evidence,
+                separator="\n",
+            )
+            th_section = self._format_context_section(
+                "Thoughts",
+                thoughts,
+                mode=mode,
+                recent_limit=recent_thoughts,
+                separator="\n\n",
+            )
+            return f"{ev_section}\n\n{th_section}\n"
+
+    def query_record(
+        self,
+        *,
+        ids: list[str] | None = None,
+        kind: str = "all",
+        query: str | None = None,
+        from_id: str | None = None,
+        to_id: str | None = None,
+        tail: int | None = None,
+        limit: int | None = None,
+        include_struck: bool = False,
+        max_bytes: int | None = None,
+    ) -> str:
+        """Read or search scientific record entries with compact formatting and byte bounds."""
+        with self._lock:
+            evidence, thoughts = self._load()
+            summary = (
+                f"Scientific record: {_pool_summary('evidence', evidence)}; "
+                f"{_pool_summary('thoughts', thoughts)}."
+            )
+            footer_reserve = 220
+
+            if ids is not None:
+                if not ids:
+                    raise ValueError(
+                        "Provide at least one entry ID in ids, or omit ids to filter."
+                    )
+                requested: list[str] = []
+                for raw_id in ids:
+                    cleaned = raw_id.strip()
+                    self.path_for(cleaned)
+                    if cleaned not in requested:
+                        requested.append(cleaned)
+                found: list[EvidenceRecord | ThoughtRecord] = []
+                missing: list[str] = []
+                for entry_id in requested:
+                    pool = evidence if entry_id.startswith("E") else thoughts
+                    if entry_id in pool:
+                        found.append(pool[entry_id])
+                    else:
+                        missing.append(entry_id)
+                header = summary
+                if missing:
+                    header += f"\nUnknown entries: {', '.join(missing)}."
+                if not found:
+                    return header
+                rendered_entries = [self.format_entry(rec) for rec in found]
+                if max_bytes is None:
+                    return header + "\n\n" + "\n\n".join(rendered_entries)
+                header_bytes = len((header + "\n\n").encode("utf-8"))
+                body_budget = max(128, max_bytes - header_bytes - footer_reserve)
+                selected: list[str] = []
+                used = 0
+                for text in rendered_entries:
+                    piece = ("\n\n" if selected else "") + text
+                    piece_bytes = len(piece.encode("utf-8"))
+                    if selected and used + piece_bytes > body_budget:
+                        break
+                    if not selected and piece_bytes > body_budget:
+                        selected.append(_clip_utf8(text, body_budget))
+                        break
+                    selected.append(text)
+                    used += piece_bytes
+                body = "\n\n".join(selected)
+                if len(selected) < len(found):
+                    remaining = [rec.id for rec in found[len(selected) :]]
+                    shown_rem = ", ".join(remaining[:8])
+                    if len(remaining) > 8:
+                        shown_rem += f" (+{len(remaining) - 8} more)"
+                    footer = (
+                        f"\n\n[Showing {len(selected)} of {len(found)} requested entries. "
+                        f"Remaining IDs: {shown_rem}.]"
+                    )
+                    return header + "\n\n" + body + footer
+                return header + "\n\n" + body
+
+            if kind not in ("all", "evidence", "thoughts"):
+                raise ValueError("kind must be 'all', 'evidence', or 'thoughts'.")
+            bound_prefix: str | None = None
+            from_num: int | None = None
+            to_num: int | None = None
+            if from_id is not None:
+                from_id = from_id.strip()
+                self.path_for(from_id)
+                bound_prefix = from_id[0]
+                from_num = _entry_num(from_id)
+            if to_id is not None:
+                to_id = to_id.strip()
+                self.path_for(to_id)
+                if bound_prefix is not None and to_id[0] != bound_prefix:
+                    raise ValueError(
+                        "from_id and to_id must both be E IDs or both be T IDs."
+                    )
+                bound_prefix = to_id[0]
+                to_num = _entry_num(to_id)
+            if from_num is not None and to_num is not None and to_num < from_num:
+                raise ValueError("to_id must be >= from_id.")
+            if bound_prefix is not None:
+                bound_kind = "evidence" if bound_prefix == "E" else "thoughts"
+                if kind != "all" and kind != bound_kind:
+                    raise ValueError(
+                        f"{bound_kind} ID bounds cannot be used with kind='{kind}'."
+                    )
+                kind = bound_kind
+            if tail is not None and tail < 1:
+                raise ValueError("tail must be >= 1.")
+            if limit is not None and limit < 1:
+                raise ValueError("limit must be >= 1.")
+
+            needle = query.strip().lower() if query and query.strip() else None
+
+            def filter_pool(
+                pool: dict[str, EvidenceRecord] | dict[str, ThoughtRecord],
+            ) -> list[EvidenceRecord | ThoughtRecord]:
+                matched: list[EvidenceRecord | ThoughtRecord] = []
+                for rec in pool.values():
+                    if not include_struck and rec.struck:
+                        continue
+                    num = _entry_num(rec.id)
+                    if from_num is not None and num < from_num:
+                        continue
+                    if to_num is not None and num > to_num:
+                        continue
+                    if needle is not None:
+                        haystack = f"{rec.id}\n{rec.text}"
+                        if isinstance(rec, EvidenceRecord) and rec.sources:
+                            haystack += "\n" + " ".join(
+                                _compact_source(src) for src in rec.sources
+                            )
+                        if needle not in haystack.lower():
+                            continue
+                    matched.append(rec)
+                if tail is not None:
+                    matched = matched[-tail:]
+                return matched
+
+            items: list[tuple[str, EvidenceRecord | ThoughtRecord]] = []
+            if kind in ("all", "evidence"):
+                items.extend(("Evidence", rec) for rec in filter_pool(evidence))
+            if kind in ("all", "thoughts"):
+                items.extend(("Thoughts", rec) for rec in filter_pool(thoughts))
+
+            total_matched = len(items)
+            if total_matched == 0:
+                return f"{summary}\n\nNo matching entries."
+
+            effective_limit = (
+                limit
+                if limit is not None
+                else (READ_RECORD_DEFAULT_LIMIT if tail is None else total_matched)
+            )
+            candidates = items[:effective_limit]
+
+            header_bytes = len((summary + "\n\n").encode("utf-8"))
+            body_budget = (
+                max(128, max_bytes - header_bytes - footer_reserve)
+                if max_bytes is not None
+                else None
+            )
+
+            output_parts: list[str] = []
+            used_bytes = 0
+            current_section: str | None = None
+            shown_count = 0
+
+            for section, rec in candidates:
+                formatted = self.format_entry(rec)
+                if section != current_section:
+                    prefix = (
+                        f"\n\n# {section}\n\n" if output_parts else f"# {section}\n\n"
+                    )
+                else:
+                    prefix = "\n" if section == "Evidence" else "\n\n"
+                chunk = prefix + formatted
+                chunk_bytes = len(chunk.encode("utf-8"))
+                if (
+                    body_budget is not None
+                    and shown_count > 0
+                    and used_bytes + chunk_bytes > body_budget
+                ):
+                    break
+                if (
+                    body_budget is not None
+                    and shown_count == 0
+                    and chunk_bytes > body_budget
+                ):
+                    avail = max(16, body_budget - len(prefix.encode("utf-8")))
+                    chunk = prefix + _clip_utf8(formatted, avail)
+                    output_parts.append(chunk)
+                    shown_count = 1
+                    break
+                output_parts.append(chunk)
+                used_bytes += chunk_bytes
+                current_section = section
+                shown_count += 1
+
+            body = "".join(output_parts)
+            if shown_count < total_matched:
+                next_rec = items[shown_count][1]
+                footer = (
+                    f"\n\n[Showing {shown_count} of {total_matched} matching entries. "
+                    f'Call read_record with from_id="{next_rec.id}" '
+                    "(or narrow with query/to_id/ids) to continue.]"
+                )
+                return summary + "\n\n" + body + footer
+            return summary + "\n\n" + body
 
     def read(self, *, active_only: bool = False) -> str:
         with self._lock:

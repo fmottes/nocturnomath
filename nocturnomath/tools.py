@@ -681,6 +681,45 @@ def build_tools(session: "ExplorationSession"):
         )
 
     @tool(
+        "read_record",
+        "Read or search entries in the scientific record (.nocturnomath/kb/evidence.md "
+        "and thoughts.md). Pass ids (e.g. ['E012', 'T004']) for exact lookup (including "
+        "struck entries), or filter with kind ('all'|'evidence'|'thoughts'), "
+        "case-insensitive query, from_id/to_id range, tail (last N matches per kind), "
+        "limit, and include_struck.",
+        {
+            "type": "object",
+            "properties": {
+                "ids": {"type": "array", "items": {"type": "string"}},
+                "kind": {"type": "string", "enum": ["all", "evidence", "thoughts"]},
+                "query": {"type": "string"},
+                "from_id": {"type": "string"},
+                "to_id": {"type": "string"},
+                "tail": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "include_struck": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    )
+    async def read_record(args):
+        try:
+            text = session.workspace.notes.query_record(
+                ids=args.get("ids"),
+                kind=args.get("kind", "all"),
+                query=args.get("query"),
+                from_id=args.get("from_id"),
+                to_id=args.get("to_id"),
+                tail=args.get("tail"),
+                limit=args.get("limit"),
+                include_struck=bool(args.get("include_struck", False)),
+                max_bytes=session._turn_tool_output_max_bytes,
+            )
+        except ValueError as exc:
+            return _failure(str(exc))
+        return _text_result(text)
+
+    @tool(
         "verdict",
         "Say what the last probe's result meant: how it came out against `expected`, "
         "and what it rules in or out. Every probe that produced a result needs one "
@@ -1124,6 +1163,7 @@ def build_tools(session: "ExplorationSession"):
         evidence,
         thought,
         strike_evidence,
+        read_record,
         verdict,
         restart_kernel,
         install_packages,

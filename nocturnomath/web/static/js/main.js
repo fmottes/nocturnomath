@@ -1,6 +1,6 @@
 import { elements, state } from "./state.js";
 import { agentQuery, apiJson, initWebSocket, sendWs } from "./transport.js";
-import { openWorkspace, applyWorkspace, browseFolders, clearDraftSelection, closeFolderPicker, goBackDocument, loadDocument, loadPlots, openFolderPicker, rawModelId, setActiveModelAndEffort, setAuthStatus, setContextUsage, setEffortForModel, setExplorationPrompt, setModelCatalogue, setPromptMode, setSessionDefaults, selectViewerTab, refreshDocuments, setPlotsFilter, togglePlotsFilterMenu, setSessionId, syncDraftSelection } from "./workspace.js";
+import { openWorkspace, applyWorkspace, browseFolders, clearDraftSelection, closeFolderPicker, goBackDocument, loadDocument, loadPlots, openFolderPicker, rawModelId, setActiveModelAndEffort, setAuthStatus, setContextUsage, setEffortForModel, setExplorationPrompt, setModelCatalogue, setPromptMode, setRecordContext, setSessionDefaults, selectViewerTab, refreshDocuments, setPlotsFilter, togglePlotsFilterMenu, setSessionId, syncDraftSelection } from "./workspace.js";
 import { appendAssistantChunk, appendAssistantDelta, appendDocumentNotification, appendErrorMessage, appendNoteNotification, appendProbeFinish, appendProbeStart, appendProbeVerdict, appendSystemMessage, appendUserMessage, finalizeAssistantTurn, syncJumpButton } from "./chat.js";
 import { clearChat, loadSessions, replaySession, restoreChat } from "./history.js";
 import { refreshSendButton, setConnectionStatus, updateAgentStatus, updateKernelStatus } from "./status.js";
@@ -572,6 +572,10 @@ function handleServerEvent(event) {
       setPromptMode(event.prompt_mode);
       break;
 
+    case "record_context_changed":
+      setRecordContext(event.record_context);
+      break;
+
     case "pending_prompts_changed":
       renderPendingPrompts(event.pending_prompts || []);
       break;
@@ -788,6 +792,9 @@ function setupEventListeners() {
   elements.explorationPromptReset.addEventListener("click", () => saveExplorationPrompt(null));
   if (elements.promptModeSelect) {
     elements.promptModeSelect.addEventListener("change", () => savePromptMode(elements.promptModeSelect.value));
+  }
+  if (elements.recordContextSelect) {
+    elements.recordContextSelect.addEventListener("change", () => saveRecordContext(elements.recordContextSelect.value));
   }
 
   // Figures session filter
@@ -1063,6 +1070,26 @@ async function savePromptMode(mode) {
     elements.promptModeStatus.textContent = error.message;
   } finally {
     elements.promptModeSelect.disabled = false;
+  }
+}
+
+async function saveRecordContext(mode) {
+  const previous = state.recordContext;
+  elements.recordContextSelect.disabled = true;
+  elements.recordContextStatus.textContent = "Saving…";
+  try {
+    const data = await apiJson("/api/settings/record-context", {
+      method: "PUT",
+      body: { mode },
+      fallbackError: "Unable to save scientific record context setting",
+    });
+    setRecordContext(data.record_context);
+    elements.recordContextStatus.textContent = "Saved for this workspace.";
+  } catch (error) {
+    setRecordContext(previous);
+    elements.recordContextStatus.textContent = error.message;
+  } finally {
+    elements.recordContextSelect.disabled = false;
   }
 }
 
